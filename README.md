@@ -1,0 +1,175 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/nabi_wordmark.svg">
+    <img src="assets/nabi_wordmark_light.svg" alt="NaBi" width="420">
+  </picture>
+</p>
+
+NaBi runs Qwen3-14B and Qwen3-32B with 3.25-bit weights, in C11 and CUDA. The 14B fits an 8 GB card and the 32B a 24 GB one.
+You get a command-line program without Python, and an OpenAI-compatible server that needs only Python's standard library.
+
+| | Qwen3-14B | Qwen3-32B |
+|---|---:|---:|
+| File | 6.63 GB | 13.94 GB |
+| Objective probes passed | 24/26 | **26/26** |
+| of these, code that runs | 7/8 | 8/8 |
+| of these, exact answers | 17/18 | 18/18 |
+| Perplexity | 7.81 | **5.94** |
+| Measured on | RTX 3060 Ti, 8 GB | Tesla P40, 24 GB |
+| Decode, greedy | 61.7 tok/s | 15.9 tok/s |
+| Decode, `--spec`, editing code | 165.6 tok/s | 37.6 tok/s |
+
+See [About the numbers](#about-the-numbers) for what they do and do not show.
+
+## Quickstart
+
+You need Linux on x86-64 with AVX2, a C compiler, make, zlib and Python 3.10 or newer. For a GPU, also a CUDA 12 toolkit and OpenSSL.
+
+```bash
+sudo apt install build-essential zlib1g-dev libssl-dev
+git clone https://github.com/colt2822/nabi && cd nabi
+```
+
+### 1. Build
+
+CPU only:
+
+```bash
+make -j2 nabi
+```
+
+CPU and NVIDIA GPU:
+
+```bash
+make -j2 nabi-cuda
+```
+
+The default build has code for Pascal (`sm_61`: Tesla P40, GTX 10 series) and Ampere (`sm_86`, which RTX 40 cards also run). For
+another generation, or to build for one card only, set `NVCCFLAGS`:
+
+```bash
+# Pascal only. CUDA 13 dropped Pascal, so use a 12.x toolkit.
+make -j2 nabi-cuda NVCCFLAGS='-O3 -gencode arch=compute_61,code=sm_61'
+```
+
+CUDA 12.0 does not accept g++ 13. If nvcc reports an unsupported GNU version, install `g++-12` and add `-ccbin g++-12` to `NVCCFLAGS`.
+
+### 2. Get a model
+
+The engine reads `.nabi` files only, not GGUF or safetensors. Put the base model's `tokenizer.json` next to the file.
+
+```bash
+pip install -U huggingface_hub
+hf download colt2822/Qwen3-14B-NABI-3.25bit --include '*.nabi' --local-dir models/14b
+hf download Qwen/Qwen3-14B tokenizer.json --local-dir models/14b
+MODEL=$(ls models/14b/*.nabi)
+python3 tools/nabi_inspect.py --verify "$MODEL"
+```
+
+For the 32B, replace `14B` with `32B` and `14b` with `32b`.
+
+### 3. Run it
+
+```bash
+# GPU
+python3 tools/nabi_run.py --nabi "$MODEL" --backend cuda --kv-quant q8 --chat --spec --prompt 'Why is the sky blue?'
+
+# CPU
+python3 tools/nabi_run.py --nabi "$MODEL" --chat --prompt 'Why is the sky blue?'
+
+# Without Python. The prompt is used as it is, without a chat template.
+./build/nabi --nabi "$MODEL" --backend cuda --prompt 'The sky is blue because'
+```
+
+For the 32B on a 24 GB card, add `--vram-target-gb 23`.
+
+### 4. Serve it
+
+```bash
+python3 tools/nabi_serve.py --nabi "$MODEL" --backend cuda --kv-quant q8 --spec --model-name nabi
+```
+
+The API is at `http://127.0.0.1:8080/v1`. To try a client before you have a model, run `python3 tools/nabi_serve.py --mock --model-name nabi`.
+
+**curl**
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "nabi", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+**Python** (`pip install openai`)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+stream = client.chat.completions.create(
+    model="nabi",
+    messages=[{"role": "user", "content": "Hello"}],
+    stream=True,
+)
+for chunk in stream:
+    if chunk.choices:
+        print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+**TypeScript** (`npm install openai`)
+
+```typescript
+import OpenAI from "openai";
+
+const client = new OpenAI({ baseURL: "http://127.0.0.1:8080/v1", apiKey: "none" });
+const reply = await client.chat.completions.create({
+  model: "nabi",
+  messages: [{ role: "user", content: "Hello" }],
+});
+console.log(reply.choices[0].message.content);
+```
+
+- **Thinking** is on by default and arrives as `reasoning_content`. Turn it off with `--no-think`, or per request with `"reasoning_effort": "none"`.
+- **Sampling** defaults to Qwen3's thinking settings: temperature 0.6, top-p 0.95, top-k 20. `min_p` is not supported and must be 0.
+- **Tools and JSON Schema** (`tools`, `response_format`) are enforced by a grammar while decoding.
+- **Network access:** the server listens on this machine only. Any other `--host` needs an API key, in `NABI_API_KEY` or `--api-key`.
+
+## Options worth knowing
+
+| Option | Effect |
+|---|---|
+| `--kv-quant q8`, `q4` | 1.88 or 3.56 times the context in the same memory. Neither is bit-exact, and q4 loses more. |
+| `--kv-budget-mb N` | Size of the KV cache, 240 by default. This limits the context length. |
+| `--vram-target-gb X` | Hard limit for GPU memory. |
+| `--spec` | Drafts tokens from text already in the prompt or reply. It helps most when the reply repeats the prompt. |
+| `--hot-tokens 4096 --max-seq 262144` | Long context on the GPU, with most of the KV cache in host RAM. Attention becomes approximate. |
+
+`--help` lists the rest.
+
+## About the numbers
+
+- **Probes** are 26 short tasks with a checkable answer: 8 run the generated code and 18 compare an exact answer. This is a small test, not a general benchmark.
+- **Perplexity** is over 128 private passages (20,245 tokens). Compare it only with other numbers from this project.
+- **Loss from quantization:** on the same tests, the 14B in FP16 passes 25/26 with perplexity 7.37. The 32B in FP16 was not run, so its loss is not known.
+- **32B speeds** were measured on the file from before its final tuning, which has the same size and layout.
+- **`--spec` speeds** in the table are the best of five prompts. Over all five, the 14B averages 89.2 tok/s and the 32B 22.8.
+
+## Tests
+
+```bash
+make -j2 test     # CPU, no model needed
+make cuda-test    # GPU kernels against the C reference, no model needed
+```
+
+## Layout
+
+| Path | Content |
+|---|---|
+| `src/`, `include/` | CPU engine, CUDA engine, tokenizer, KV cache, command-line program |
+| `tools/nabi_run.py` | Run one prompt |
+| `tools/nabi_serve.py` | OpenAI-compatible server |
+| `tools/nabi_inspect.py` | Check a file, or plan memory for a model |
+| `docs/NABI_V3_SPEC.md` | The file format |
+
+## License
+
+The code is under the [MIT license](LICENSE). The model weights are separate and follow the Apache 2.0 license of Qwen3.
