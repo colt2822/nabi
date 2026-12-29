@@ -2,10 +2,12 @@
 
     /usr/bin/python3 -m unittest tests/test_nabi_tok.py
 
-Most tests use a small tokenizer trained here. RealQwen3 needs Qwen3's tokenizer.json, from
-$NABI_TOKENIZER (file or directory) or the Hugging Face cache, and is skipped without it.
+Most tests use small tokenizers trained here. RealQwen3 needs Qwen3's tokenizer.json, from
+$NABI_TOKENIZER (file or directory) or the Hugging Face cache, and is skipped without it. So are the tests
+with the files of Llama 3 and Mistral 7B v0.3, from $NABI_TOKENIZER_LLAMA3 and $NABI_TOKENIZER_MISTRAL.
 """
 import ctypes as C
+import functools
 import json
 import os
 import random
@@ -19,6 +21,9 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import nabi_run as nr  # noqa: E402
+
 QWEN3_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
                r"|\s*[\r\n]+|\s+(?!\S)|\s+")
 ADDED = [("<|endoftext|>", True), ("<|im_start|>", True), ("<|im_end|>", True), ("<tool_call>", False),
@@ -47,7 +52,24 @@ GOLDEN = [
     ("<|im_start <think", [27, 91, 318, 4906, 366, 26865]),
     ("def f(x):\n    return x ** 2\r\n", [750, 282, 2075, 982, 262, 470, 856, 3070, 220, 17, 319]),
 ]
-PLAIN, SKIP_SPECIAL = 1, 1
+# The same for Llama 3 8B and Mistral 7B v0.3, with the first token that these files add.
+GOLDEN_LLAMA3 = [
+    ("Hello, world! 12345", [128000, 9906, 11, 1917, 0, 220, 4513, 1774]),
+    ("  two  spaces\n\tend ", [128000, 220, 1403, 220, 12908, 198, 6379, 220]),
+    ("caf\xe9 cafe\u0301 \U0001f9ff", [128000, 936, 59958, 42030, 54939, 11410, 100, 123]),
+    ("def f(x):\r\n    return x ** 2", [128000, 755, 282, 2120, 5903, 262, 471, 865, 3146, 220, 17]),
+    ("<|start_header_id|>user<|end_header_id|>\n\nhi<|eot_id|>", [128000, 128006, 882, 128007, 271, 6151, 128009]),
+]
+GOLDEN_MISTRAL = [
+    ("Hello, world! 12345", [1, 23325, 29493, 2294, 29576, 29473, 29508, 29518, 29538, 29549, 29550]),
+    ("  two  spaces\n\tend ", [1, 29473, 1757, 29473, 11367, 781, 780, 1184, 29473]),
+    ("caf\xe9 cafe\u0301 \U0001f9ff", [1, 29113, 8681, 2280, 29717, 29473, 1011, 930, 938, 962]),
+    ("def f(x):\r\n    return x ** 2", [1, 1569, 1053, 29500, 29512, 21126, 781, 3055, 1372, 2086, 1387, 29473, 29518]),
+    ("[INST] hi[/INST] yo</s>", [1, 3, 12782, 4, 24702, 2]),
+]
+PLAIN, SKIP_SPECIAL, BOS = 1, 1, 2
+QWEN3_CHAT, LLAMA3_CHAT, MISTRAL_CHAT = 1, 2, 3
+BLANK = "\u2581"
 ENOMEM, EINVAL = -1, -2
 
 
@@ -168,6 +190,68 @@ def train(n_merges=400):
     }
 
 
+def first_token(name, i):
+    """The post-processor that puts one token in front of a text."""
+    return {"type": "TemplateProcessing", "single": [{"SpecialToken": {"id": name, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [], "special_tokens": {name: {"id": name, "ids": [i], "tokens": [name]}}}
+
+
+def added(i, name):
+    return dict(id=i, content=name, special=True, single_word=False, lstrip=False, rstrip=False, normalized=False)
+
+
+def llama3_spec(base=None):
+    """The small tokenizer in the manner of Llama 3: up to three digits a word, whole words first, no NFC."""
+    spec = json.loads(json.dumps(base or train()))
+    vocab, model = spec["model"]["vocab"], spec["model"]
+    for a, b in (("1", "2"), ("12", "3"), ("123", "4")):  # the last one can never be used
+        model["merges"].append([a, b])
+        vocab.setdefault(a + b, len(vocab))
+    vocab["zqzq"] = len(vocab)  # no merges lead there
+    names = ["<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]
+    spec["added_tokens"] = [added(len(vocab) + i, s) for i, s in enumerate(names)]
+    spec["normalizer"], model["ignore_merges"] = None, True
+    split = spec["pre_tokenizer"]["pretokenizers"][0]
+    split["pattern"]["Regex"] = QWEN3_SPLIT.replace(r"|\p{N}|", r"|\p{N}{1,3}|")
+    spec["post_processor"] = {"type": "Sequence", "processors": [spec["decoder"], first_token(names[0], len(vocab))]}
+    return spec
+
+
+def mistral_spec(n_merges=200):
+    """A sentencepiece vocabulary in the manner of Mistral 7B v0.3."""
+    names = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]"]
+    words = Counter(re.findall(f"{BLANK}*[^{BLANK}]+", CORPUS.replace(" ", BLANK)))
+    words = {w: (list(w), n) for w, n in words.items()}
+    vocab = {s: i for i, s in enumerate([*names, *(f"<0x{b:02X}>" for b in range(256))])}
+    merges = []
+    while len(merges) < n_merges:
+        pairs = Counter()
+        for parts, n in words.values():
+            for p in zip(parts, parts[1:]):
+                pairs[p] += n
+        if not pairs:
+            break
+        best = max(pairs, key=lambda p: (pairs[p], p))
+        merges.append(" ".join(best))
+        vocab.setdefault(best[0] + best[1], len(vocab))
+        words = {w: (merge(parts, best), n) for w, (parts, n) in words.items()}
+    for c in sorted(set(CORPUS.replace(" ", BLANK)) - {"\n", "日"}):  # these two become bytes
+        vocab.setdefault(c, len(vocab))
+    merges = [m for m in merges if all(x in vocab for x in m.split(" "))]
+    return {
+        "version": "1.0", "truncation": None, "padding": None, "added_tokens": [added(i, s) for i, s in enumerate(names)],
+        "normalizer": None,
+        "pre_tokenizer": {"type": "Metaspace", "replacement": BLANK, "prepend_scheme": "first", "split": False},
+        "post_processor": first_token("<s>", 1),
+        "decoder": {"type": "Sequence", "decoders": [{"type": "Replace", "pattern": {"String": BLANK}, "content": " "},
+                                                       {"type": "ByteFallback"}, {"type": "Fuse"},
+                                                       {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+        "model": {"type": "BPE", "dropout": None, "unk_token": "<unk>", "continuing_subword_prefix": None,
+                  "end_of_word_suffix": None, "fuse_unk": True, "byte_fallback": True, "ignore_merges": False,
+                  "vocab": vocab, "merges": merges},
+    }
+
+
 # ---- the C library ----------------------------------------------------------------------------------
 
 class Call(C.Structure):
@@ -197,9 +281,9 @@ class CTok:
 
     def encode(self, text, flags=0):
         data = text.encode() if isinstance(text, str) else text
-        ids = (C.c_uint32 * (3 * len(data) + 1))()
+        ids = (C.c_uint32 * (3 * len(data) + 2))()
         n = LIB.nabi_tok_encode(self.p, data, len(data), flags, ids, len(ids))
-        assert 0 <= n <= 3 * len(data), n
+        assert 0 <= n <= len(ids), n
         return ids[:n]
 
     def decode(self, ids, flags=0):
@@ -210,7 +294,7 @@ class CTok:
         return out.raw[:n]
 
 
-def chat(messages, tools=(), generate=False, thinking=True):
+def chat(messages, tools=(), generate=False, thinking=True, form=None):
     b = lambda s: None if s is None else s.encode()
     arr = (Message * max(1, len(messages)))()
     for m, d in zip(arr, messages):
@@ -218,11 +302,12 @@ def chat(messages, tools=(), generate=False, thinking=True):
         m.role, m.content, m.reasoning = b(d["role"]), b(d.get("content")), b(d.get("reasoning"))
         m.calls, m.n_calls = (Call * len(calls))(*calls), len(calls)
     options = Options((C.c_char_p * len(tools))(*map(b, tools)), len(tools), generate, not thinking)
-    n = LIB.nabi_tok_chat(arr, len(messages), options, None, 0)
+    call = LIB.nabi_tok_chat if form is None else functools.partial(LIB.nabi_tok_chat_as, form)
+    n = call(arr, len(messages), options, None, 0)
     if n < 0:
         return n
     out = C.create_string_buffer(n + 1)
-    assert LIB.nabi_tok_chat(arr, len(messages), options, out, n) == n
+    assert call(arr, len(messages), options, out, n) == n
     return out.raw[:n].decode()
 
 
@@ -242,6 +327,8 @@ def setUpModule():
         ("encode", i64, [ptr, C.c_char_p, size, C.c_int, ptr, size]),
         ("decode", i64, [ptr, ptr, size, C.c_int, ptr, size]),
         ("chat", i64, [C.POINTER(Message), size, C.POINTER(Options), ptr, size]),
+        ("chat_as", i64, [C.c_int, C.POINTER(Message), size, C.POINTER(Options), ptr, size]),
+        ("chat_format", C.c_int, [ptr]), ("eos", size, [ptr, ptr]),
     ]:
         f = getattr(LIB, f"nabi_tok_{name}")
         f.restype, f.argtypes = result, args
@@ -381,7 +468,7 @@ class SmallTokenizer(Parity, unittest.TestCase):
             return spec
         split = ("pre_tokenizer", "pretokenizers", 0)
         for spec, why in [
-            (change((*split, "pattern", "Regex"), QWEN3_SPLIT.replace(r"\p{N}|", r"\p{N}{1,3}|")), "pre-tokenizer"),
+            (change((*split, "pattern", "Regex"), QWEN3_SPLIT.replace(r"|\p{N}|", r"|\p{N}{1,4}|")), "pre-tokenizer"),
             (change((*split, "invert"), True), "pre-tokenizer"),
             (change(("pre_tokenizer",), None), "pre-tokenizer"),
             (change(("normalizer",), {"type": "NFKC"}), "normalizer"),
@@ -410,6 +497,139 @@ class SmallTokenizer(Parity, unittest.TestCase):
                 CTok(write(text[:i] + r.choice('"{}[],:\\0n x') + text[i + 1:], "bad.json")).close()
             except ValueError:
                 pass
+
+
+class OtherModels(unittest.TestCase):
+    """Llama 3 and Mistral: the C code, the Python code of tools/nabi_run.py and expectations written by hand."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = {}
+        legacy, always = mistral_spec(), mistral_spec()
+        always["pre_tokenizer"]["prepend_scheme"] = "always"
+        legacy["pre_tokenizer"] = None
+        legacy["normalizer"] = {"type": "Sequence", "normalizers": [
+            {"type": "Prepend", "prepend": BLANK}, {"type": "Replace", "pattern": {"String": " "}, "content": BLANK}]}
+        for name, spec in (("llama3", llama3_spec(SPEC)), ("mistral", mistral_spec()), ("always", always), ("legacy", legacy)):
+            path = write(spec, name + ".json")
+            cls.tok[name] = CTok(path), nr.Tokenizer(path), spec
+            cls.addClassCleanup(cls.tok[name][0].close)
+
+    def names(self, name, text, flags=0):
+        c, py, _ = self.tok[name]
+        ids = c.encode(text, flags)
+        self.assertEqual(py.encode(text, bos=bool(flags & BOS)), ids, ascii(text))
+        return [py.names_special.get(i, py.names.get(i)) for i in ids]
+
+    def test_c_and_python_agree(self):
+        r = random.Random(6)
+        for name, (c, py, _) in self.tok.items():
+            texts = [*SAMPLES, CORPUS, BLANK, f"{BLANK}a {BLANK}", "1234567 12", *(random_text(r, py.special) for _ in range(1500))]
+            for text in texts:
+                if re.search("[\x1c-\x1f]", text):  # Python's \\s has these, that of `tokenizers` does not
+                    continue
+                ids = c.encode(text)
+                self.assertEqual(py.encode(text), ids, (name, ascii(text)))
+                self.assertEqual(py.encode(text, bos=True), c.encode(text, BOS), (name, ascii(text)))
+                raw = b"".join(map(py.decode_bytes, ids))
+                self.assertEqual(c.decode(ids), raw.removeprefix(b" ") if py.spm else raw, (name, ascii(text)))
+                if name in ("llama3", "mistral"):
+                    lost = name == "mistral" and text.startswith((" ", BLANK))  # its blank is taken for the added one
+                    self.assertEqual(c.decode(ids).decode(), (text[lost:]).replace(BLANK, " ") if py.spm else text)
+
+    def test_llama3(self):
+        self.assertEqual(self.names("llama3", "1234567"), ["123", "4", "5", "6", "7"])
+        self.assertEqual(self.names("llama3", "zqzq"), ["zqzq"])
+        self.assertNotIn("zqzq", self.names("llama3", "zqzqz"))
+        self.assertEqual(self.names("llama3", "1", BOS), ["<|begin_of_text|>", "1"])
+        self.assertEqual(self.names("llama3", "<|begin_of_text|>1", BOS), ["<|begin_of_text|>", "1"])
+        self.assertEqual(self.tok["llama3"][0].encode("e\u0301"), self.tok["llama3"][0].encode(b"e\xcc\x81"))
+
+    def test_mistral(self):
+        for name, start, after in (("mistral", [BLANK], []), ("always", [BLANK], [BLANK]), ("legacy", [BLANK], [BLANK])):
+            self.assertEqual(self.names(name, "4[INST]4"), [*start, "4", "[INST]", *after, "4"])
+        self.assertEqual(self.names("mistral", " 4"), [BLANK, "4"])
+        self.assertEqual(self.names("legacy", " 4"), [BLANK * 2, "4"])
+        self.assertEqual(self.names("mistral", "[INST]\n日", BOS), ["<s>", "[INST]", "<0x0A>", "<0xE6>", "<0x97>", "<0xA5>"])
+        c = self.tok["mistral"][0]
+        self.assertEqual(c.decode(c.encode(b"[INST]\xff\xe6x")), b"[INST]\xff\xe6x")
+        self.assertEqual(LIB.nabi_tok_id(c.p, b"\n", 1), 5 + 10)
+        self.assertEqual(LIB.nabi_tok_id(c.p, b" ", 1), self.tok["mistral"][2]["model"]["vocab"][BLANK])
+        self.assertEqual(c.decode(c.encode("a" * 10**6)), b"a" * 10**6)
+
+    def test_end_tokens_and_chat_formats(self):
+        ids = (C.c_uint32 * 6)()
+        for name, ends, form, label in (("llama3", ["<|eot_id|>", "<|end_of_text|>"], LLAMA3_CHAT, "llama3"),
+                                        ("mistral", ["</s>"], MISTRAL_CHAT, "mistral")):
+            c, py, _ = self.tok[name]
+            self.assertEqual([py.names_special[i] for i in ids[:LIB.nabi_tok_eos(c.p, ids)]], ends)
+            self.assertEqual([py.names_special[i] for i in py.eos], ends)
+            self.assertEqual((LIB.nabi_tok_chat_format(c.p), py.chat_format), (form, label))
+        c = CTok(write(SPEC))
+        self.assertEqual(ids[:LIB.nabi_tok_eos(c.p, ids)], [c.encode("<|im_end|>")[0], c.encode("<|endoftext|>")[0]])
+        self.assertEqual(LIB.nabi_tok_chat_format(c.p), QWEN3_CHAT)
+        self.assertEqual(c.encode("the", BOS), c.encode("the"))
+        c.close()
+
+    def test_other_files_are_refused(self):
+        def change(spec, path, value):
+            spec = at = json.loads(json.dumps(spec))
+            for k in path[:-1]:
+                at = at[k]
+            at[path[-1]] = value
+            return spec
+        llama3, mistral = self.tok["llama3"][2], self.tok["mistral"][2]
+        single = ("post_processor", "single")
+        ends = [*mistral["post_processor"]["single"], {"SpecialToken": {"id": "</s>", "type_id": 0}}]
+        for spec, why in [
+            (change(mistral, ("pre_tokenizer", "split"), True), "pre-tokenizer"),
+            (change(mistral, ("pre_tokenizer", "prepend_scheme"), "last"), "pre-tokenizer"),
+            (change(mistral, ("pre_tokenizer", "replacement"), "_"), "pre-tokenizer"),
+            (change(mistral, ("model", "byte_fallback"), False), "byte fallback"),
+            (change(mistral, single, ends), "post-processor"),
+            (change(mistral, (*single, 0, "SpecialToken", "id"), "<z>"), "unknown token"),
+            (change(self.tok["legacy"][2], ("normalizer", "normalizers", 1, "content"), "_"), "normalizer"),
+            (change(llama3, ("post_processor", "processors", 1, "type"), "BertProcessing"), "post-processor"),
+        ]:
+            path = write(spec, "bad.json")
+            with self.assertRaisesRegex(ValueError, why):
+                CTok(path)
+            with self.assertRaises(nr.RunError):
+                nr.Tokenizer(path)
+
+    def test_chat(self):
+        """The expected texts are what the official Jinja templates render."""
+        say = lambda *turns: [dict(role=r, content=c) for r, c in turns]
+        talk = say(("system", "Be brief. "), ("user", "a"), ("assistant", " b\n"), ("user", "c "))
+        turn = "<|start_header_id|>{}<|end_header_id|>\n\n{}".format
+        llama3 = "<|begin_of_text|>" + "<|eot_id|>".join(
+            [turn("system", "Be brief."), turn("user", "a"), turn("assistant", "b"), turn("user", "c"), ""])
+        self.assertEqual(chat(talk, form=LLAMA3_CHAT), llama3)
+        self.assertEqual(chat(talk, form=LLAMA3_CHAT, generate=True), llama3 + turn("assistant", ""))
+        self.assertEqual(chat(talk, form=MISTRAL_CHAT, generate=True), "<s>[INST] a[/INST] b</s>[INST] Be brief. \n\nc [/INST]")
+        for name, form in (("llama3", LLAMA3_CHAT), ("mistral", MISTRAL_CHAT)):
+            self.assertEqual(self.tok[name][1].chat(" Hi\n"), chat(say(("user", " Hi\n")), form=form, generate=True))
+        self.assertEqual(chat(talk, form=QWEN3_CHAT), chat(talk))
+        for form in (LLAMA3_CHAT, MISTRAL_CHAT):
+            self.assertEqual(chat(say(("user", "a")), tools=["{}"], form=form), EINVAL)
+            self.assertEqual(chat(say(("tool", "a")), form=form), EINVAL)
+            self.assertEqual(chat([], form=form), EINVAL)
+        for turns in (("assistant",), ("user", "user"), ("system",), ("user", "system")):
+            self.assertEqual(chat(say(*((r, "a") for r in turns)), form=MISTRAL_CHAT), EINVAL)
+        self.assertEqual(chat(talk, form=0), EINVAL)
+
+    def test_real_files(self):
+        for key, golden in (("NABI_TOKENIZER_LLAMA3", GOLDEN_LLAMA3), ("NABI_TOKENIZER_MISTRAL", GOLDEN_MISTRAL)):
+            with self.subTest(key):
+                if not os.environ.get(key):
+                    self.skipTest(f"set {key}")
+                path = Path(os.environ[key])
+                path = path / "tokenizer.json" if path.is_dir() else path
+                c, py = CTok(path), nr.Tokenizer(path)
+                for text, ids in golden:
+                    self.assertEqual(c.encode(text, BOS), ids, ascii(text))
+                    self.assertEqual(py.encode(text, bos=True), ids, ascii(text))
+                c.close()
 
 
 class ChatTemplate(unittest.TestCase):

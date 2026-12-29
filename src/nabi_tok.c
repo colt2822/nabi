@@ -11,10 +11,13 @@
 #define MAX_ID ((uint32_t)1 << 24)
 #define CODEPOINTS 0x110000u /* CODEPOINTS + b stands for the invalid byte b */
 
-/* The only split pattern implemented; see word_end(). */
-static const char QWEN3_SPLIT[] =
-    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*"
-    "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+/* The two split patterns implemented, which differ in the digits of a word; see word_end(). */
+#define SPLIT(digits) \
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|" digits "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*" \
+    "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+static const char QWEN3_SPLIT[] = SPLIT("\\p{N}"), LLAMA3_SPLIT[] = SPLIT("\\p{N}{1,3}");
+
+#define BLANK "\xE2\x96\x81" /* U+2581, which sentencepiece writes for a space */
 
 enum { LETTER = 1, NUMBER = 2, SPACE = 4, MARK = 8, NFC_CHANGES = 16, NFC_SECOND = 32 };
 
@@ -799,7 +802,10 @@ static void map_set(pair_map *m, uint32_t a, uint32_t b, uint32_t value, uint32_
 /* ---- tokenizer ------------------------------------------------------------ */
 
 enum { PRESENT = 1, ADDED = 2, SPECIAL = 4 };
-typedef struct { const char *s; uint32_t len, flags; } token;
+/* `name` is what the merges are written in: the bytes `s` themselves, except in a sentencepiece vocabulary. */
+typedef struct { const char *s, *name; uint32_t len, name_len, flags; } token;
+/* When a piece of text gets a blank in front: never; the start of the text; every piece; even before a blank. */
+enum { PREFIX_NEVER, PREFIX_FIRST, PREFIX_ALWAYS, PREFIX_DOUBLE };
 
 struct nabi_tok {
     char *arena; /* bytes of all tokens */
@@ -814,6 +820,12 @@ struct nabi_tok {
     pair_map merges, compose;
     uint8_t *cls; /* per code point, and for the invalid bytes after them */
     int nfc;
+    int spm;                 /* sentencepiece: characters and byte tokens instead of a byte alphabet */
+    int prefix, strip_blank; /* spm: PREFIX_*, and whether decoding drops the blank again */
+    int whole_words;         /* a word that is a token needs no merges ("ignore_merges") */
+    uint32_t digits;         /* most digits in a word */
+    uint32_t bos;            /* NONE: the file adds no token in front */
+    int chat;                /* NABI_TOK_CHAT_* */
 };
 
 static uint32_t *name_at(const nabi_tok *t, const char *s, size_t len) {
@@ -822,20 +834,52 @@ static uint32_t *name_at(const nabi_tok *t, const char *s, size_t len) {
     size_t i = (size_t)(h ^ h >> 32) & t->by_name_mask;
     for (;; i = (i + 1) & t->by_name_mask) {
         uint32_t id = t->by_name[i];
-        if (id == NONE || (t->tokens[id].len == len && !memcmp(t->tokens[id].s, s, len))) return &t->by_name[i];
+        if (id == NONE || (t->tokens[id].name_len == len && !memcmp(t->tokens[id].name, s, len))) return &t->by_name[i];
     }
 }
 
 uint32_t nabi_tok_size(const nabi_tok *t) { return t->n_tokens; }
 
-int64_t nabi_tok_id(const nabi_tok *t, const char *bytes, size_t len) {
+static uint32_t added_id(const nabi_tok *t, const char *s, size_t len) {
     for (size_t i = 0; i < t->n_added; i++) {
         const token *k = &t->tokens[t->added[i]];
-        if (k->len == len && !memcmp(k->s, bytes, len)) return t->added[i];
+        if (k->len == len && !memcmp(k->s, s, len)) return t->added[i];
     }
-    uint32_t id = *name_at(t, bytes, len);
+    return NONE;
+}
+
+int64_t nabi_tok_id(const nabi_tok *t, const char *bytes, size_t len) {
+    uint32_t id = added_id(t, bytes, len);
+    if (id == NONE && !t->spm) {
+        id = *name_at(t, bytes, len);
+    } else if (id == NONE) {
+        size_t n = 0;
+        char *name = calloc(3 * len + 1, 1);
+        if (!name) return -1;
+        for (size_t i = 0; i < len; i++) {
+            size_t k = bytes[i] == ' ' ? 3 : 1;
+            memcpy(name + n, k == 3 ? BLANK : bytes + i, k);
+            n += k;
+        }
+        id = *name_at(t, name, n);
+        free(name);
+        if (id == NONE && len == 1) id = t->byte_id[(uint8_t)*bytes];
+    }
     return id == NONE ? -1 : (int64_t)id;
 }
+
+size_t nabi_tok_eos(const nabi_tok *t, uint32_t ids[NABI_TOK_MAX_EOS]) {
+    static const char *const END[NABI_TOK_MAX_EOS] = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>",
+                                                      "<|end_of_text|>", "</s>"};
+    size_t n = 0;
+    for (size_t i = 0; i < NABI_TOK_MAX_EOS; i++) {
+        uint32_t id = added_id(t, END[i], strlen(END[i]));
+        if (id != NONE) ids[n++] = id;
+    }
+    return n;
+}
+
+int nabi_tok_chat_format(const nabi_tok *t) { return t->chat; }
 
 const char *nabi_tok_bytes(const nabi_tok *t, uint32_t id, size_t *len) {
     int known = id < t->n_tokens && t->tokens[id].flags;
@@ -1019,27 +1063,109 @@ static uint32_t to_bytes(const uint16_t of_char[0x144], char *s, size_t len) {
     return n;
 }
 
-static const char *check_format(const char *root, int *nfc) {
-    const char *p = get(root, "normalizer"), *model = get(root, "model");
-    *nfc = p != NULL;
+/* Qwen3 and Llama 3: a regular expression, then GPT-2's bytes. */
+static const char *check_byte_level(nabi_tok *t, const char *root, const char *model) {
+    const char *p = get(root, "normalizer");
+    t->nfc = p != NULL;
     if (p && !is_string(get(p, "type"), "NFC")) return "the normalizer is not NFC";
 
     p = get(root, "pre_tokenizer");
     const char *split = first(get(p, "pretokenizers"));
-    const char *bytes = split ? next(split) : NULL;
+    const char *bytes = split ? next(split) : NULL, *regex = get(get(split, "pattern"), "Regex");
+    t->digits = is_string(regex, LLAMA3_SPLIT) ? 3 : 1;
     if (!is_string(get(p, "type"), "Sequence") || !bytes || next(bytes) || !is_string(get(split, "type"), "Split") ||
-        !is_string(get(get(split, "pattern"), "Regex"), QWEN3_SPLIT) || !is_string(get(split, "behavior"), "Isolated") ||
+        (t->digits == 1 && !is_string(regex, QWEN3_SPLIT)) || !is_string(get(split, "behavior"), "Isolated") ||
         is_true(get(split, "invert")) || !is_string(get(bytes, "type"), "ByteLevel") ||
         is_true(get(bytes, "add_prefix_space")) || is_true(get(bytes, "use_regex")))
-        return "the pre-tokenizer is not Qwen3's";
+        return "the pre-tokenizer is not that of Qwen3, Llama 3 or Mistral";
+    t->whole_words = is_true(get(model, "ignore_merges"));
+    return NULL;
+}
 
-    p = get(root, "post_processor");
-    if (p && !is_string(get(p, "type"), "ByteLevel")) return "the post-processor is not ByteLevel";
+/* Mistral: the whole text is one word. Newer files say so with Metaspace, older ones with a normalizer. */
+static const char *check_spm(nabi_tok *t, const char *root, const char *model) {
+    const char *norm = get(root, "normalizer"), *pre = get(root, "pre_tokenizer"), *scheme = get(pre, "prepend_scheme");
+    t->spm = 1;
+    if (pre) {
+        const char *split = get(pre, "split");
+        t->prefix = is_string(scheme, "first") ? PREFIX_FIRST : is_string(scheme, "always") ? PREFIX_ALWAYS : PREFIX_NEVER;
+        if (norm || !is_string(get(pre, "replacement"), BLANK) || !split || *split != 'f' ||
+            (t->prefix == PREFIX_NEVER && !is_string(scheme, "never")))
+            return "the pre-tokenizer is not that of Qwen3, Llama 3 or Mistral";
+    } else {
+        const char *a = first(get(norm, "normalizers")), *b = a ? next(a) : NULL;
+        t->prefix = PREFIX_DOUBLE;
+        if (!b || next(b) || !is_string(get(a, "type"), "Prepend") || !is_string(get(a, "prepend"), BLANK) ||
+            !is_string(get(b, "type"), "Replace") || !is_string(get(get(b, "pattern"), "String"), " ") ||
+            !is_string(get(b, "content"), BLANK))
+            return "the normalizer is not that of Qwen3, Llama 3 or Mistral";
+    }
+    if (!is_true(get(model, "byte_fallback")) || is_true(get(model, "ignore_merges")))
+        return "the model is not BPE with byte fallback";
+    for (const char *p = first(get(get(root, "decoder"), "decoders")); p; p = next(p))
+        if (is_string(get(p, "type"), "Strip")) t->strip_blank = 1;
+    return NULL;
+}
+
+/* ByteLevel changes no ids. A template may put one token in front; *bos is its name. */
+static int check_post(const char *p, const char **bos) {
+    if (!p || is_string(get(p, "type"), "ByteLevel")) return 1;
+    if (is_string(get(p, "type"), "Sequence")) {
+        for (const char *q = first(get(p, "processors")); q; q = next(q))
+            if (is_string(get(q, "type"), "Sequence") || !check_post(q, bos)) return 0;
+        return 1;
+    }
+    if (*bos || !is_string(get(p, "type"), "TemplateProcessing")) return 0;
+    const char *item = first(get(p, "single"));
+    if (item && get(item, "SpecialToken")) {
+        *bos = get(get(item, "SpecialToken"), "id");
+        if (!*bos || *(*bos) != '"') return 0;
+        item = next(item);
+    }
+    return item && get(item, "Sequence") && !next(item);
+}
+
+static const char *check_format(nabi_tok *t, const char *root, const char **bos) {
+    const char *model = get(root, "model"), *pre = get(root, "pre_tokenizer"), *norm = get(root, "normalizer");
+    t->bos = NONE;
+    int spm = is_string(get(pre, "type"), "Metaspace") || (!pre && is_string(get(norm, "type"), "Sequence"));
+    const char *why = spm ? check_spm(t, root, model) : check_byte_level(t, root, model);
+    if (why) return why;
+    if (!check_post(get(root, "post_processor"), bos)) return "the post-processor does more than add a first token";
     const char *prefix = get(model, "continuing_subword_prefix"), *suffix = get(model, "end_of_word_suffix");
-    if (!is_string(get(model, "type"), "BPE") || get(model, "dropout") || is_true(get(model, "ignore_merges")) ||
+    if (!is_string(get(model, "type"), "BPE") || get(model, "dropout") ||
         (prefix && !is_string(prefix, "")) || (suffix && !is_string(suffix, "")))
         return "the model is not plain BPE";
     return NULL;
+}
+
+/* The byte that a sentencepiece name such as <0x0A> stands for, or -1. */
+static int byte_name(const char *s, size_t len) {
+    uint32_t v;
+    char hex[4] = {'0', '0', 0, 0};
+    if (len != 6 || memcmp(s, "<0x", 3) || s[5] != '>') return -1;
+    memcpy(hex + 2, s + 3, 2);
+    return hex4(hex, &v) ? (int)v : -1;
+}
+
+/* The text of a sentencepiece name; never longer than the name. */
+static uint32_t spm_bytes(const char *name, size_t len, char *out) {
+    uint32_t n = 0;
+    int b = byte_name(name, len);
+    if (b >= 0) return out[0] = (char)b, 1;
+    for (size_t i = 0; i < len;) {
+        int blank = len - i >= 3 && !memcmp(name + i, BLANK, 3);
+        out[n++] = blank ? ' ' : name[i];
+        i += blank ? 3 : 1;
+    }
+    return n;
+}
+
+static void find_chat_format(nabi_tok *t) {
+    static const char *const MARK[] = {[NABI_TOK_CHAT_QWEN3] = "<|im_start|>", [NABI_TOK_CHAT_LLAMA3] = "<|start_header_id|>",
+                                       [NABI_TOK_CHAT_MISTRAL] = "[INST]"};
+    for (int f = NABI_TOK_CHAT_QWEN3; f <= NABI_TOK_CHAT_MISTRAL && !t->chat; f++)
+        if (added_id(t, MARK[f], strlen(MARK[f])) != NONE) t->chat = f;
 }
 
 static const char *load_tokens(nabi_tok *t, const char *vocab, const char *added, size_t file_size) {
@@ -1060,7 +1186,7 @@ static const char *load_tokens(nabi_tok *t, const char *vocab, const char *added
     while (size < n * 2) size *= 2;
     t->n_tokens = max + 1;
     t->by_name_mask = size - 1;
-    t->arena = malloc(file_size + 1);
+    t->arena = malloc(2 * file_size + 1); /* names, and the bytes of sentencepiece names */
     t->tokens = calloc(t->n_tokens, sizeof *t->tokens);
     t->by_name = malloc(size * sizeof *t->by_name);
     t->added = malloc((t->n_added + 1) * sizeof *t->added);
@@ -1071,13 +1197,17 @@ static const char *load_tokens(nabi_tok *t, const char *vocab, const char *added
     for (const char *p = first(vocab); p; p = next(p)) {
         get_id(value(p), &id);
         string(p, s, &len);
-        uint32_t k = to_bytes(of_char, s, len);
+        uint32_t k = t->spm ? (uint32_t)len : to_bytes(of_char, s, len);
         if (k == NONE) return "a token is not in the byte alphabet";
         uint32_t *slot = name_at(t, s, k);
         if (t->tokens[id].flags || *slot != NONE) return "duplicate token in the vocabulary";
-        t->tokens[id] = (token){s, k, PRESENT};
+        t->tokens[id] = (token){s, s, k, k, PRESENT};
         *slot = id;
         s += k;
+        if (t->spm) {
+            t->tokens[id].s = s;
+            s += t->tokens[id].len = spm_bytes(t->tokens[id].name, k, s);
+        }
     }
     size_t i = 0;
     for (const char *p = first(added); p; p = next(p)) {
@@ -1087,16 +1217,17 @@ static const char *load_tokens(nabi_tok *t, const char *vocab, const char *added
         if (is_true(get(p, "lstrip")) || is_true(get(p, "rstrip")) || is_true(get(p, "single_word")) ||
             is_true(get(p, "normalized")))
             return "an added token uses lstrip, rstrip, single_word or normalized";
-        if (t->tokens[id].flags && (t->tokens[id].len != len || memcmp(t->tokens[id].s, s, len)))
+        if (t->tokens[id].flags && (t->tokens[id].name_len != len || memcmp(t->tokens[id].name, s, len)))
             return "an added token reuses the id of another token";
-        t->tokens[id] = (token){s, (uint32_t)len, PRESENT | ADDED | (is_true(get(p, "special")) ? SPECIAL : 0)};
+        t->tokens[id] = (token){s, s, (uint32_t)len, (uint32_t)len, PRESENT | ADDED | (is_true(get(p, "special")) ? SPECIAL : 0)};
         t->added[i++] = id;
         t->added_first[(uint8_t)*s] = 1;
         s += len;
     }
     for (int b = 0; b < 256; b++) {
-        char c = (char)b;
-        t->byte_id[b] = *name_at(t, &c, 1);
+        char c = (char)b, name[8];
+        if (t->spm) snprintf(name, sizeof name, "<0x%02X>", b);
+        t->byte_id[b] = t->spm ? *name_at(t, name, 6) : *name_at(t, &c, 1);
         if (t->byte_id[b] == NONE) return "the vocabulary lacks a single byte";
     }
     return NULL;
@@ -1124,7 +1255,7 @@ static const char *load_merges(nabi_tok *t, const char *merges, char *buf) {
             a = (size_t)(right++ - buf);
             b = len - a - 1;
         }
-        uint32_t na = to_bytes(of_char, buf, a), nb = to_bytes(of_char, right, b);
+        uint32_t na = t->spm ? (uint32_t)a : to_bytes(of_char, buf, a), nb = t->spm ? (uint32_t)b : to_bytes(of_char, right, b);
         if (na == NONE || nb == NONE) return "a merge is not in the byte alphabet";
         uint32_t ia = *name_at(t, buf, na), ib = *name_at(t, right, nb);
         memmove(buf + na, right, nb);
@@ -1184,11 +1315,17 @@ nabi_tok *nabi_tok_load(const char *path, char *err, size_t err_cap) {
     else if (!t || !(buf = malloc(size + 1))) why = "out of memory";
     else if (!(end = skip(ws(json), 0)) || ws(end) != json + size) why = "not valid JSON";
     if (!why) {
-        const char *root = ws(json), *model = get(root, "model");
-        why = check_format(root, &t->nfc);
+        const char *root = ws(json), *model = get(root, "model"), *bos = NULL;
+        size_t len;
+        why = check_format(t, root, &bos);
         if (!why) why = load_tokens(t, get(model, "vocab"), get(root, "added_tokens"), size);
         if (!why) why = load_merges(t, get(model, "merges"), buf);
         if (!why) why = load_unicode(t);
+        if (!why && bos) {
+            string(bos, buf, &len);
+            if ((t->bos = added_id(t, buf, len)) == NONE) why = "the post-processor adds an unknown token";
+        }
+        if (!why) find_chat_format(t);
     }
     free(json);
     free(buf);
@@ -1317,8 +1454,8 @@ static uint32_t lower(uint32_t c) {
     return c >= 'A' && c <= 'Z' ? c + 32 : c == 0x17F ? 's' : c; /* U+017F, long s, matches (?i:s) */
 }
 
-/* The end of the word starting at i: QWEN3_SPLIT by hand, one block per alternative. */
-static size_t word_end(const uint8_t *cls, const uint32_t *c, size_t i, size_t n) {
+/* The end of the word starting at i: SPLIT by hand, one block per alternative. */
+static size_t word_end(const uint8_t *cls, const uint32_t *c, size_t i, size_t n, uint32_t digits) {
     size_t j = i, last_newline = SIZE_MAX;
 
     if (c[i] == '\'' && i + 1 < n) {
@@ -1333,7 +1470,10 @@ static size_t word_end(const uint8_t *cls, const uint32_t *c, size_t i, size_t n
         return j;
     }
 
-    if (cls[c[i]] & NUMBER) return i + 1;
+    if (cls[c[i]] & NUMBER) {
+        for (j = i + 1; j < n && j < i + digits && cls[c[j]] & NUMBER;) j++;
+        return j;
+    }
 
     j = i + (c[i] == ' ');
     if (j < n && !(cls[c[j]] & (LETTER | NUMBER | SPACE))) {
@@ -1398,11 +1538,12 @@ static void emit(encoder *e, uint32_t id) {
     e->n++;
 }
 
+/* The word is the ids of the first `len` symbols. */
 static void bpe(encoder *e, size_t len) {
     symbol *s = e->sym;
     e->heap_n = 0;
     for (uint32_t i = 0; i < len; i++)
-        s[i] = (symbol){e->t->byte_id[(uint8_t)e->bytes[i]], i - 1, i + 1 < len ? i + 1 : NONE, NONE, 0}; /* 0 - 1 == NONE */
+        s[i] = (symbol){s[i].id, i - 1, i + 1 < len ? i + 1 : NONE, NONE, 0}; /* 0 - 1 == NONE */
     for (uint32_t i = 0; i + 1 < len; i++) queue_pair(e, i);
     while (e->heap_n) {
         uint64_t top = heap_pop(e);
@@ -1431,19 +1572,49 @@ static int reserve(encoder *e, size_t bytes) {
     return e->room != 0;
 }
 
-/* Text without added tokens. */
-static int encode_piece(encoder *e, const char *text, size_t len) {
+/* One symbol per character of the vocabulary, or per byte of any other. */
+static int encode_spm(encoder *e, const char *text, size_t len, int at_start) {
     const nabi_tok *t = e->t;
+    const int blank = *text == ' ' || (len >= 3 && !memcmp(text, BLANK, 3));
+    const uint32_t space = *name_at(t, BLANK, 3);
+    size_t n = 0;
+    if (!reserve(e, len + 3)) return 0;
+    if (t->prefix == PREFIX_DOUBLE || (!blank && (t->prefix == PREFIX_ALWAYS || (t->prefix == PREFIX_FIRST && at_start)))) {
+        if (space != NONE) e->sym[n++].id = space;
+        else for (int i = 0; i < 3; i++) e->sym[n++].id = t->byte_id[(uint8_t)BLANK[i]];
+    }
+    for (size_t i = 0, k; i < len; i += k) {
+        uint32_t c, id;
+        const char *s = text + i;
+        k = utf8_get(s, len - i, &c);
+        id = c == ' ' ? space : c >= CODEPOINTS ? NONE : *name_at(t, s, k);
+        if (id != NONE) e->sym[n++].id = id;
+        else for (size_t j = 0; j < k; j++) e->sym[n++].id = t->byte_id[(uint8_t)s[j]];
+    }
+    bpe(e, n);
+    return 1;
+}
+
+/* Text without added tokens. */
+static int encode_piece(encoder *e, const char *text, size_t len, int at_start) {
+    const nabi_tok *t = e->t;
+    if (t->spm) return encode_spm(e, text, len, at_start);
     size_t n = 0, end;
     uint32_t *c = malloc(len * sizeof *c);
     if (!c) return 0;
     for (size_t i = 0; i < len; n++) i += utf8_get(text + i, len - i, &c[n]);
     int ok = !t->nfc || nfc(t, &c, &n);
     for (size_t i = 0; ok && i < n; i = end) {
-        end = word_end(t->cls, c, i, n);
+        end = word_end(t->cls, c, i, n, t->digits);
         if (!(ok = reserve(e, 4 * (end - i)))) break;
         size_t bytes = 0;
         for (size_t j = i; j < end; j++) bytes += utf8_put(e->bytes + bytes, c[j]);
+        uint32_t whole = t->whole_words ? *name_at(t, e->bytes, bytes) : NONE;
+        if (whole != NONE) {
+            emit(e, whole);
+            continue;
+        }
+        for (size_t j = 0; j < bytes; j++) e->sym[j].id = t->byte_id[(uint8_t)e->bytes[j]];
         bpe(e, bytes);
     }
     free(c);
@@ -1467,17 +1638,20 @@ int64_t nabi_tok_encode(const nabi_tok *t, const char *text, size_t len, int fla
     size_t start = 0, i = 0;
     int ok = 1;
     if (len > MAX_TEXT) return NABI_TOK_EINVAL;
+    if (flags & NABI_TOK_BOS && t->bos != NONE &&
+        (flags & NABI_TOK_PLAIN || !len || added_at(t, text, len) != t->bos)) /* a chat text already has it */
+        emit(&e, t->bos);
     while (ok && i < len) {
         uint32_t id = flags & NABI_TOK_PLAIN ? NONE : added_at(t, text + i, len - i);
         if (id == NONE) {
             i++;
             continue;
         }
-        if (i > start) ok = encode_piece(&e, text + start, i - start);
+        if (i > start) ok = encode_piece(&e, text + start, i - start, !start);
         emit(&e, id);
         start = i += t->tokens[id].len;
     }
-    if (ok && len > start) ok = encode_piece(&e, text + start, len - start);
+    if (ok && len > start) ok = encode_piece(&e, text + start, len - start, !start);
     free(e.bytes);
     free(e.sym);
     free(e.heap);
@@ -1498,10 +1672,14 @@ static void puts_(writer *w, const char *s) { put(w, s, strlen(s)); }
 
 int64_t nabi_tok_decode(const nabi_tok *t, const uint32_t *ids, size_t n, int flags, char *out, size_t cap) {
     writer w = {out, out ? cap : 0, 0};
+    int blank = t->strip_blank;
     for (size_t i = 0; i < n; i++) {
         if (ids[i] >= t->n_tokens) continue;
         const token *k = &t->tokens[ids[i]];
-        if (!(flags & NABI_TOK_SKIP_SPECIAL && k->flags & SPECIAL)) put(&w, k->s, k->len);
+        if (flags & NABI_TOK_SKIP_SPECIAL && k->flags & SPECIAL) continue;
+        int drop = blank && k->len && *k->s == ' ';
+        if (k->len) blank = 0;
+        put(&w, k->s + drop, k->len - (uint32_t)drop);
     }
     return (int64_t)w.n;
 }
@@ -1619,4 +1797,73 @@ int64_t nabi_tok_chat(const nabi_tok_message *m, size_t n, const nabi_tok_chat_o
         if (o->no_thinking) puts_(&w, "<think>\n\n</think>\n\n");
     }
     return (int64_t)w.n;
+}
+
+/* Python's str.strip(), as the templates of Llama 3 and Mistral use it. */
+static int is_space(uint32_t c) {
+    if (c >= 0x1C && c <= 0x1F) return 1;
+    for (size_t i = 0; i < n_spaces; i++)
+        if (c >= spaces[i].first && c <= spaces[i].last) return 1;
+    return 0;
+}
+
+static span trim(const char *s) {
+    size_t from = 0, to = 0, n = strlen(s), k;
+    uint32_t c;
+    for (size_t i = 0; i < n; i += k) {
+        k = utf8_get(s + i, n - i, &c);
+        if (!is_space(c)) to = i + k;
+        else if (!to) from = i + k;
+    }
+    return to ? (span){s + from, to - from} : (span){"", 0};
+}
+
+static int64_t chat_llama3(const nabi_tok_message *m, size_t n, int generate, writer *w) {
+    puts_(w, "<|begin_of_text|>");
+    for (size_t i = 0; i < n; i++) {
+        span x = trim(text_or_empty(m[i].content));
+        puts_(w, "<|start_header_id|>");
+        puts_(w, m[i].role);
+        puts_(w, "<|end_header_id|>\n\n");
+        put(w, x.s, x.len);
+        puts_(w, "<|eot_id|>");
+    }
+    if (generate) puts_(w, "<|start_header_id|>assistant<|end_header_id|>\n\n");
+    return (int64_t)w->n;
+}
+
+/* The template of Mistral 7B v0.3: the system message goes into the last question. */
+static int64_t chat_mistral(const nabi_tok_message *m, size_t n, writer *w) {
+    const char *system = is_role(m, "system") ? text_or_empty(m->content) : NULL;
+    const size_t first_turn = system != NULL;
+    puts_(w, "<s>");
+    for (size_t i = first_turn; i < n; i++) {
+        const int user = (i - first_turn) % 2 == 0;
+        if (!is_role(&m[i], user ? "user" : "assistant")) return NABI_TOK_EINVAL;
+        if (user) {
+            puts_(w, "[INST] ");
+            if (system && i == n - 1) {
+                puts_(w, system);
+                puts_(w, "\n\n");
+            }
+            puts_(w, text_or_empty(m[i].content));
+            puts_(w, "[/INST]");
+        } else {
+            span x = trim(text_or_empty(m[i].content));
+            puts_(w, " ");
+            put(w, x.s, x.len);
+            puts_(w, "</s>");
+        }
+    }
+    return first_turn < n ? (int64_t)w->n : NABI_TOK_EINVAL;
+}
+
+int64_t nabi_tok_chat_as(int format, const nabi_tok_message *m, size_t n, const nabi_tok_chat_options *o, char *out, size_t cap) {
+    writer w = {out, out ? cap : 0, 0};
+    if (format == NABI_TOK_CHAT_QWEN3) return nabi_tok_chat(m, n, o, out, cap);
+    if ((format != NABI_TOK_CHAT_LLAMA3 && format != NABI_TOK_CHAT_MISTRAL) || !n || (o && o->n_tools)) return NABI_TOK_EINVAL;
+    for (size_t i = 0; i < n; i++)
+        if (!m[i].role || m[i].n_calls || !(is_role(&m[i], "system") || is_role(&m[i], "user") || is_role(&m[i], "assistant")))
+            return NABI_TOK_EINVAL;
+    return format == NABI_TOK_CHAT_LLAMA3 ? chat_llama3(m, n, o && o->add_generation_prompt, &w) : chat_mistral(m, n, &w);
 }

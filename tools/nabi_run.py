@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream text from a Qwen3 .nabi model (src/nabi_run.c). Standard library only.
+"""Stream text from a .nabi model (src/nabi_run.c): Qwen3, Llama 3 or Mistral 7B. Standard library only.
 
     python3 tools/nabi_run.py --nabi model.nabi --tokenizer DIR --prompt "Hello" --chat
     python3 tools/nabi_run.py --nabi model.nabi --prompt-ids 1,2,3 --bench
@@ -78,6 +78,13 @@ STATUS = {OK: "length", ERROR: "error", KV_FULL: "kv_full", STOPPED: "stopped", 
 # no min_p, which is the same as 0.
 QWEN3_THINKING = dict(temperature=0.6, top_p=0.95, top_k=20, min_p=0.0)
 THINK, END_THINK = "<think>", "</think>"
+# {format: (the token that gives it away, one question)}. The official templates, without a system message.
+CHAT_FORMATS = {
+    "qwen3": ("<|im_start|>", "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n"),
+    "llama3": ("<|start_header_id|>", "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n%s<|eot_id|>"
+                                      "<|start_header_id|>assistant<|end_header_id|>\n\n"),
+    "mistral": ("[INST]", "<s>[INST] %s[/INST]")}
+END_TOKENS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "</s>")
 QWEN3_14B = dict(n_layers=40, hidden=5120, intermediate=17408, heads=40, kv_heads=8, head_dim=128,
                  vocab=151936, max_positions=40960)
 
@@ -1019,7 +1026,9 @@ def open_cuda(a, max_seq=0):
 # ---- tokenizer --------------------------------------------------------------------------------------
 
 class Tokenizer:
-    """Byte-level BPE from a Hugging Face tokenizer.json, as Qwen uses it."""
+    """BPE from a Hugging Face tokenizer.json: byte-level as Qwen and Llama 3 use it, or the converted
+    sentencepiece vocabulary of Mistral 7B, where the whole text is one word. src/nabi_tok.c is the same in C."""
+    BLANK = "\u2581"  # what sentencepiece writes for a space
 
     def __init__(self, path):
         import re
@@ -1028,17 +1037,20 @@ class Tokenizer:
         if path.is_dir():
             path /= "tokenizer.json"
         t = json.loads(path.read_text(encoding="utf-8"))
-        model, pre = t["model"], t["pre_tokenizer"]
+        model, pre, norm = t["model"], t.get("pre_tokenizer") or {}, t.get("normalizer") or {}
         steps = pre.get("pretokenizers", [pre])
-        split = [s for s in steps if s["type"] == "Split"]
-        if model["type"] != "BPE" or len(split) != 1 or not any(s["type"] == "ByteLevel" for s in steps):
-            raise RunError(f"{path}: not a Qwen byte-level BPE tokenizer")
-        self.nfc = (t.get("normalizer") or {}).get("type") == "NFC"
+        split = [s for s in steps if s.get("type") == "Split"]
+        self.spm = pre.get("type") == "Metaspace" or not pre and norm.get("type") == "Sequence"
+        if model["type"] != "BPE" or (not self.spm and (len(split) != 1 or not any(s["type"] == "ByteLevel" for s in steps))):
+            raise RunError(f"{path}: not the tokenizer of a Qwen, Llama 3 or Mistral 7B model")
+        self.nfc = norm.get("type") == "NFC"
         self.normalize = unicodedata.normalize
         self.vocab = model["vocab"]
         pairs = (m.split(" ") if isinstance(m, str) else m for m in model["merges"])
         self.ranks = {tuple(p): i for i, p in enumerate(pairs)}
+        self.whole_words = bool(model.get("ignore_merges"))
         self.special = {a["content"]: a["id"] for a in t["added_tokens"]}
+        self.control = {a["id"] for a in t["added_tokens"] if a.get("special")}
         self.names = {i: s for s, i in self.vocab.items()}
         self.names_special = {i: s for s, i in self.special.items()}
         # GPT-2's printable alphabet for bytes
@@ -1046,10 +1058,47 @@ class Tokenizer:
         rest = [b for b in range(256) if b not in plain]
         self.alphabet = {b: chr(b) for b in plain} | {b: chr(256 + i) for i, b in enumerate(rest)}
         self.bytes = {c: b for b, c in self.alphabet.items()}
-        self.words = re.compile(self.expand(split[0]["pattern"]["Regex"], unicodedata.category))
+        if self.spm:
+            self.prefix = self.spm_prefix(path, pre, norm, model)
+            # No token goes on after a blank inside it, so blanks separate words that can be cached.
+            whole = any(re.search(f"[^{self.BLANK}]{self.BLANK}", s) for s in self.vocab if s not in self.special)
+            self.words = re.compile("(?s:.+)" if whole else f"{self.BLANK}*[^{self.BLANK}]+|{self.BLANK}+")
+        else:
+            self.words = re.compile(self.expand(split[0]["pattern"]["Regex"], unicodedata.category))
         self.splitter = re.compile("(" + "|".join(map(re.escape, sorted(self.special, key=len, reverse=True)))
                                    + ")") if self.special else None
+        self.bos = self.first_token(path, t.get("post_processor"))
+        self.eos = [self.special[s] for s in END_TOKENS if s in self.special]
+        self.chat_format = next((k for k, (mark, _) in CHAT_FORMATS.items() if mark in self.special), None)
         self.cache = {}
+
+    def spm_prefix(self, path, pre, norm, model):
+        """When a piece of text gets a blank in front: "never", "first", "always", or "double": even before a blank."""
+        if pre:
+            prefix = pre.get("prepend_scheme")
+            known = pre.get("replacement") == self.BLANK and pre.get("split") is False and not norm
+        else:
+            prefix, known = "double", norm.get("normalizers") == [
+                {"type": "Prepend", "prepend": self.BLANK},
+                {"type": "Replace", "pattern": {"String": " "}, "content": self.BLANK}]
+        if (not known or prefix not in ("never", "first", "always", "double") or not model.get("byte_fallback")
+                or self.whole_words or not all(f"<0x{b:02X}>" in self.vocab for b in range(256))):
+            raise RunError(f"{path}: not the tokenizer of a Qwen, Llama 3 or Mistral 7B model")
+        return prefix
+
+    def first_token(self, path, post):
+        """Id of the token that the file puts in front of a text, such as <|begin_of_text|>, or None."""
+        found = None
+        for p in (post or {}).get("processors", [post] if post else []):
+            if p["type"] == "ByteLevel":
+                continue
+            single = p.get("single") or []
+            names = [x["SpecialToken"]["id"] for x in single if "SpecialToken" in x]
+            if (p["type"] != "TemplateProcessing" or found is not None or "Sequence" not in single[-1]
+                    or len(names) != len(single) - 1 or len(names) > 1 or any(n not in self.special for n in names)):
+                raise RunError(f"{path}: the post-processor does more than add a first token")
+            found = self.special[names[0]] if names else None
+        return found
 
     @staticmethod
     def expand(regex, category):
@@ -1082,7 +1131,12 @@ class Tokenizer:
 
     def bpe(self, word):
         if word not in self.cache:
-            parts = [self.alphabet[b] for b in word.encode("utf-8")]
+            if self.spm:  # characters, and the bytes of those that are not in the vocabulary
+                parts = [p for c in word for p in ([c] if c in self.vocab else [f"<0x{b:02X}>" for b in c.encode("utf-8")])]
+            else:
+                parts = [self.alphabet[b] for b in word.encode("utf-8")]
+                if self.whole_words and "".join(parts) in self.vocab:
+                    parts = ["".join(parts)]
             while len(parts) > 1:
                 rank, i = min((self.ranks.get(p, 1 << 30), i) for i, p in enumerate(zip(parts, parts[1:])))
                 if rank == 1 << 30:
@@ -1091,20 +1145,48 @@ class Tokenizer:
             self.cache[word] = [self.vocab[p] for p in parts]
         return self.cache[word]
 
-    def encode(self, text):
+    def encode_piece(self, text, first=False):
+        """Text in which control tokens mean nothing. first: nothing comes before it."""
+        if not text:
+            return []
+        if self.spm:
+            text = text.replace(" ", self.BLANK)
+            if self.prefix == "double" or (not text.startswith(self.BLANK)
+                                           and (self.prefix == "always" or self.prefix == "first" and first)):
+                text = self.BLANK + text
+        elif self.nfc:
+            text = self.normalize("NFC", text)
+        return [i for word in self.words.findall(text) for i in self.bpe(word)]
+
+    def encode(self, text, bos=False):
+        """bos: start with the token that the file puts in front of a text, unless the text has it already."""
         out = []
-        for piece in self.splitter.split(text) if self.splitter else [text]:
+        for i, piece in enumerate(self.splitter.split(text) if self.splitter else [text]):
             if piece in self.special:
                 out.append(self.special[piece])
-            elif piece:
-                piece = self.normalize("NFC", piece) if self.nfc else piece
-                for word in self.words.findall(piece):
-                    out += self.bpe(word)
-        return out
+            else:
+                out += self.encode_piece(piece, first=not i)
+        return self.with_bos(out) if bos else out
+
+    def with_bos(self, ids):
+        return ids if self.bos is None or ids[:1] == [self.bos] else [self.bos, *ids]
+
+    def chat(self, question):
+        """One question in the model's chat format."""
+        if not self.chat_format:
+            raise RunError("--chat: the tokenizer has the control tokens of no known chat format")
+        if self.chat_format == "llama3":  # its template does that
+            question = question.strip()
+        return CHAT_FORMATS[self.chat_format][1].replace("%s", question)
 
     def decode_bytes(self, token):
         if token in self.names_special:
             return self.names_special[token].encode()
+        if self.spm:
+            name = self.names.get(token, "")
+            if len(name) == 6 and name.startswith("<0x"):
+                return bytes([int(name[3:5], 16)])
+            return name.replace(self.BLANK, " ").encode()
         return bytes(self.bytes[c] for c in self.names.get(token, ""))
 
 
@@ -1194,7 +1276,7 @@ def parse_args(argv):
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--prompt")
     src.add_argument("--prompt-ids", metavar="1,2,3", help="token ids; no tokenizer needed")
-    ap.add_argument("--chat", action="store_true", help="wrap --prompt in Qwen's chat template")
+    ap.add_argument("--chat", action="store_true", help="wrap --prompt in the model's chat template (Qwen3, Llama 3 or Mistral)")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--temperature", type=float, default=QWEN3_THINKING["temperature"], help="0 is greedy")
     ap.add_argument("--top-p", type=float, default=QWEN3_THINKING["top_p"])
@@ -1260,15 +1342,12 @@ def generate(a):
     if a.prompt_ids:
         ids = [int(i) for i in a.prompt_ids.split(",")]
     elif tok:
-        text = a.prompt
-        if a.chat:
-            text = f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
-        ids = tok.encode(text)
+        ids = tok.encode(tok.chat(a.prompt) if a.chat else a.prompt, bos=True)
     else:
         raise RunError("--prompt needs --tokenizer (or use --prompt-ids)")
     if not ids or min(ids) < 0 or max(ids) >= header.vocab:
         raise RunError("the prompt is empty or has token ids outside the vocabulary")
-    eos = [] if a.bench or not tok else [tok.special[s] for s in ("<|im_end|>", "<|endoftext|>") if s in tok.special]
+    eos = [] if a.bench or not tok else tok.eos
 
     # Without paging, positions beyond the budget can never be used. With it, a request that fits in the
     # budget never pages, however few frames that takes; the engine refuses a budget too small to page.
@@ -1304,7 +1383,10 @@ def generate(a):
             (prompt_ns if ev.is_prompt else token_ns).append(ev.ns)
             if not ev.is_prompt and not a.bench:
                 if ev.token not in eos:
-                    text = utf8.decode(tok.decode_bytes(ev.token)) if tok else f"{ev.token} "
+                    data = tok.decode_bytes(ev.token) if tok else b""
+                    if tok and tok.spm and a.chat and len(token_ns) == 1:
+                        data = data.removeprefix(b" ")  # it separates the reply from [/INST]
+                    text = utf8.decode(data) if tok else f"{ev.token} "
                     print(text, end="", flush=True)
             if time.monotonic() - shown[0] >= 5:  # live speed over the last 32 tokens
                 shown[0] = time.monotonic()

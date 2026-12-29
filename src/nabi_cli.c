@@ -4,10 +4,11 @@
  *       src/nabi_run.c src/nabi_kv_vault.c src/nabi_ngram.c src/nabi_block_runner.c src/nabi_3bit_cpu.c src/nabi_kernel.c -o nabi -ldl -lz -lm -pthread
  *
  * -fopenmp is optional; without it there is one thread. Leave out -mavx2 on other machines.
- * Add -DNABI_CLI_TOK src/nabi_tok.c to read a Qwen3 tokenizer.json directly.
+ * Add -DNABI_CLI_TOK src/nabi_tok.c to read a tokenizer.json (Qwen3, Llama 3, Mistral 7B) directly.
  *
  *   ./nabi --nabi model.nabi --prompt "9707 11 1879" --max-tokens 32
  *   ./nabi --nabi model.nabi --tokenizer tokenizer.json --prompt "Hello, world"
+ *   ./nabi --nabi model.nabi --chat --prompt "Why is the sky blue?"
  *   ./nabi --model model.nabi --backend cpu --spec --prompt "Hello"
  *   ./nabi --model model.nabi --backend cuda --spec --prompt "Hello"
  *   ./nabi --nabi model.nabi --bench --json --threads 4
@@ -132,7 +133,7 @@ typedef struct {
     const char *model, *prompt, *tokenizer, *tokenizer_data;
     uint64_t max_tokens, threads, max_seq, hot_tokens;
     double kv_budget_mb, vram_target_gb;
-    int bench, stats, json, cuda, spec, self_spec, kv_quant;
+    int bench, stats, json, cuda, spec, self_spec, kv_quant, chat;
     const char *cuda_lib, *vault_save, *vault_load;
     nabi_run_sampler sampler;
 } options;
@@ -151,6 +152,10 @@ static const char USAGE[] =
     "  --spec                 prompt lookup with sampled verification (CPU or CUDA)\n"
     "  --prompt TEXT          text with a tokenizer, otherwise IDs such as 1,2,3\n"
     "                         CUDA finds tokenizer.json beside the model for text\n"
+#ifdef NABI_CLI_TOK
+    "  --chat                 put --prompt in the model's chat format (Qwen3, Llama 3 or Mistral);\n"
+    "                         finds tokenizer.json beside the model\n"
+#endif
     "  --max-tokens N         tokens to generate (default 256)\n"
     "  --bench                ignore end tokens and print speeds instead of the output;\n"
     "                         without --prompt, feed 32 fixed token ids\n"
@@ -164,7 +169,7 @@ static const char USAGE[] =
     "  --vram-target-gb X     hard limit of CUDA device memory in 10^9 bytes (default: auto)\n"
     "  --threads N            CPU only, 0 is automatic (default)\n"
 #ifdef NABI_CLI_TOK
-    "  --tokenizer PATH       Qwen3 tokenizer.json, or a plugin (.so) exporting\n"
+    "  --tokenizer PATH       tokenizer.json of Qwen3, Llama 3 or Mistral 7B, or a plugin (.so) exporting\n"
     "                         " NABI_TOKENIZER_SYMBOL "\n"
 #else
     "  --tokenizer LIB.so     plugin exporting " NABI_TOKENIZER_SYMBOL "\n"
@@ -198,7 +203,7 @@ static int parse_real(const char *name, const char *s, double max, double *out) 
 /* 0: go on; 1: help was printed; -1: wrong usage */
 static int parse_options(int argc, char **argv, options *o) {
     enum { MODEL = 1, PROMPT, MAX_TOKENS, BENCH, STATS, JSON, KV_BUDGET, VRAM_TARGET, THREADS, TOKENIZER, TOKENIZER_DATA,
-           TEMPERATURE, TOP_P, TOP_K, SEED, BACKEND, SPEC, SELF_SPEC, CUDA_LIB, KV_QUANT, VAULT_SAVE, VAULT_LOAD, MAX_SEQ, HOT_TOKENS, HELP };
+           TEMPERATURE, TOP_P, TOP_K, SEED, BACKEND, SPEC, SELF_SPEC, CUDA_LIB, KV_QUANT, VAULT_SAVE, VAULT_LOAD, MAX_SEQ, HOT_TOKENS, CHAT, HELP };
     static const struct option LONG[] = {
         {"model", 1, NULL, MODEL}, {"backend", 1, NULL, BACKEND}, {"spec", 0, NULL, SPEC},
         {"self-spec", 0, NULL, SELF_SPEC}, {"kv-quant", 1, NULL, KV_QUANT},
@@ -210,6 +215,9 @@ static int parse_options(int argc, char **argv, options *o) {
         {"threads", 1, NULL, THREADS}, {"tokenizer", 1, NULL, TOKENIZER},
         {"tokenizer-data", 1, NULL, TOKENIZER_DATA}, {"temperature", 1, NULL, TEMPERATURE},
         {"top-p", 1, NULL, TOP_P}, {"top-k", 1, NULL, TOP_K}, {"seed", 1, NULL, SEED},
+#ifdef NABI_CLI_TOK
+        {"chat", 0, NULL, CHAT},
+#endif
         {"help", 0, NULL, HELP}, {NULL, 0, NULL, 0}};
     *o = (options){.max_tokens = 256, .kv_budget_mb = 240, .sampler = {0.6f, 0.95f, 20, 0}};
     int c, at = 0, bad = 0;
@@ -230,6 +238,7 @@ static int parse_options(int argc, char **argv, options *o) {
         case VAULT_LOAD: o->vault_load = optarg; break;
         case SELF_SPEC: o->self_spec = 1; break;
         case SPEC: o->spec = 1; break;
+        case CHAT: o->chat = 1; break;
         case CUDA_LIB: o->cuda_lib = optarg; break;
         case MODEL: o->model = optarg; break;
         case PROMPT: o->prompt = optarg; break;
@@ -272,6 +281,7 @@ static int parse_options(int argc, char **argv, options *o) {
         bad = complain("--hot-tokens must be a multiple of %d and at least 64", NABI_CUDA_PAGE_TOKENS);
     if (!bad && !o->model) bad = complain("--nabi is required");
     if (!bad && !o->prompt && !o->bench) bad = complain("--prompt is required, except with --bench");
+    if (!bad && o->chat && !o->prompt) bad = complain("--chat needs --prompt");
     if (!bad && o->tokenizer_data && !o->tokenizer) bad = complain("--tokenizer-data needs --tokenizer");
 #ifndef _OPENMP
     if (!bad && o->threads > 1) complain("built without OpenMP: --threads is ignored");
@@ -312,44 +322,62 @@ static int is_json(const char *path) {
 #ifdef NABI_CLI_TOK
 typedef struct {
     nabi_tok *tok;
-    uint32_t eos[2];
-} qwen_tokenizer;
+    uint32_t eos[NABI_TOK_MAX_EOS];
+    int chat, format; /* --chat: NABI_TOK_CHAT_* */
+    int started;      /* the reply has begun */
+} json_tokenizer;
 
-static long qwen_encode(void *ctx, const char *text, size_t len, uint32_t *ids, size_t cap) {
-    return (long)nabi_tok_encode(((qwen_tokenizer *)ctx)->tok, text, len, 0, ids, cap);
+static long json_encode(void *ctx, const char *text, size_t len, uint32_t *ids, size_t cap) {
+    const json_tokenizer *t = ctx;
+    if (!t->chat) return (long)nabi_tok_encode(t->tok, text, len, NABI_TOK_BOS, ids, cap);
+    const nabi_tok_message m = {.role = "user", .content = text};
+    const nabi_tok_chat_options o = {.add_generation_prompt = 1};
+    const int64_t n = nabi_tok_chat_as(t->format, &m, 1, &o, NULL, 0);
+    char *all = n < 0 ? NULL : malloc((size_t)n + 1);
+    if (!all) return -1;
+    nabi_tok_chat_as(t->format, &m, 1, &o, all, (size_t)n);
+    const long got = (long)nabi_tok_encode(t->tok, all, (size_t)n, NABI_TOK_BOS, ids, cap);
+    free(all);
+    return got;
 }
 
-static long qwen_decode(void *ctx, uint32_t id, char *bytes, size_t cap) {
+static long json_decode(void *ctx, uint32_t id, char *bytes, size_t cap) {
+    json_tokenizer *t = ctx;
     size_t len = 0;
-    const char *p = nabi_tok_bytes(((qwen_tokenizer *)ctx)->tok, id, &len);
+    if (t->chat && !t->started) { /* without the space that separates a reply of Mistral from [/INST] */
+        const long n = (long)nabi_tok_decode(t->tok, &id, 1, 0, bytes, cap);
+        t->started = n >= 0 && (size_t)n <= cap;
+        return n;
+    }
+    const char *p = nabi_tok_bytes(t->tok, id, &len);
     if (!p) return 0; /* the head is wider than the vocabulary */
     memcpy(bytes, p, len < cap ? len : cap);
     return (long)len;
 }
 
-static void qwen_close(void *ctx) {
-    nabi_tok_free(((qwen_tokenizer *)ctx)->tok);
+static void json_close(void *ctx) {
+    nabi_tok_free(((json_tokenizer *)ctx)->tok);
     free(ctx);
 }
 
-static int open_qwen(const char *path, nabi_tokenizer *out) {
-    static const char *const END[] = {"<|im_end|>", "<|endoftext|>"};
+static int open_json(const options *o, const char *path, nabi_tokenizer *out) {
     char err[256] = "failed to load";
-    qwen_tokenizer *q = calloc(1, sizeof *q);
-    if (!q) return complain("out of memory");
-    if (!(q->tok = nabi_tok_load(path, err, sizeof err))) {
-        free(q);
+    json_tokenizer *t = calloc(1, sizeof *t);
+    if (!t) return complain("out of memory");
+    if (!(t->tok = nabi_tok_load(path, err, sizeof err))) {
+        free(t);
         return complain("tokenizer: %s", err);
     }
-    *out = (nabi_tokenizer){q, qwen_encode, qwen_decode, qwen_close, q->eos, 0};
-    for (size_t i = 0; i < sizeof END / sizeof *END; i++) {
-        const int64_t id = nabi_tok_id(q->tok, END[i], strlen(END[i]));
-        if (id >= 0) q->eos[out->n_eos++] = (uint32_t)id;
-    }
+    t->chat = o->chat;
+    t->format = nabi_tok_chat_format(t->tok);
+    *out = (nabi_tokenizer){t, json_encode, json_decode, json_close, t->eos, nabi_tok_eos(t->tok, t->eos)};
+    if (o->chat && t->format == NABI_TOK_CHAT_NONE)
+        return complain("--chat: %s has the control tokens of no known chat format", path);
     return 0;
 }
 #else
-static int open_qwen(const char *path, nabi_tokenizer *out) {
+static int open_json(const options *o, const char *path, nabi_tokenizer *out) {
+    (void)o;
     (void)out;
     return complain("tokenizer: %s: this nabi was built without -DNABI_CLI_TOK and takes plugins only", path);
 }
@@ -358,18 +386,19 @@ static int open_qwen(const char *path, nabi_tokenizer *out) {
 static int open_tokenizer(const options *o, void **lib, nabi_tokenizer *tok) {
     if (!o->tokenizer) {
         /* Preserve raw IDs, including when a tokenizer is installed. */
-        if (!o->cuda || !o->prompt || !o->prompt[strspn(o->prompt, "0123456789, \t\r\n")]) return 0;
+        if (!o->chat && (!o->cuda || !o->prompt || !o->prompt[strspn(o->prompt, "0123456789, \t\r\n")])) return 0;
         const char *slash = strrchr(o->model, '/');
         size_t dir = slash ? (size_t)(slash + 1 - o->model) : 0;
         char *path = malloc(dir + sizeof "tokenizer.json");
         if (!path) return complain("out of memory");
         memcpy(path, o->model, dir);
         strcpy(path + dir, "tokenizer.json");
-        int rc = open_qwen(path, tok);
+        int rc = open_json(o, path, tok);
         free(path);
         return rc;
     }
-    if (is_json(o->tokenizer)) return open_qwen(o->tokenizer, tok);
+    if (is_json(o->tokenizer)) return open_json(o, o->tokenizer, tok);
+    if (o->chat) return complain("--chat needs a tokenizer.json, not a plugin");
     /* dlopen() searches the system directories for a name without a slash. */
     char err[256] = "failed to start", *path = malloc(strlen(o->tokenizer) + 3);
     if (!path) return complain("out of memory");

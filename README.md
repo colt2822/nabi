@@ -155,12 +155,22 @@ console.log(reply.choices[0].message.content);
 
 ## Other architectures
 
-The engines also run Llama 3 and Mistral layers: the same block as Qwen3, without the RMS norms of queries and keys. The file says so
+The engines also run Llama 3 and Mistral 7B v0.3: the same block as Qwen3, without the RMS norms of queries and keys. The file says so
 with the flag `NABI_FILE_NO_QK_NORM`, and `rope_theta` is read from its header. There are no published files of these models yet.
+
+Text prompts work as they do for Qwen3. Put the base model's `tokenizer.json` next to the file; its contents decide the tokenizer, the
+first token (`<|begin_of_text|>` or `<s>`), the end tokens and the chat format:
+
+```bash
+build/nabi --nabi model.nabi --chat --prompt 'Why is the sky blue?'
+python3 tools/nabi_run.py --nabi model.nabi --chat --prompt 'Why is the sky blue?'
+```
 
 - `python3 tools/nabi_inspect.py arch path/to/config.json --json` shows the header of a model, and under `unsupported` what the format cannot hold:
   the RoPE scaling of Llama 3.1 and later, and sliding windows.
-- The tokenizer and the chat template are Qwen3's. For other models, give `--prompt` token ids, such as `1,2,3`.
+- The chat formats are those of Qwen3 (`<|im_start|>`), Llama 3 (`<|start_header_id|>`) and Mistral 7B v0.3 (`[INST]`). A tokenizer of
+  another kind is refused, including the "tekken" files of newer Mistral models; give `--prompt` token ids, such as `1,2,3`, instead.
+- Tools, JSON-schema tool calls and thinking in `tools/nabi_serve.py` are for Qwen3's chat format only.
 - The GPU engine needs a `head_dim` of 128.
 
 ## Tests

@@ -76,6 +76,7 @@ MAX_BODY = 16 << 20
 PAGE = nr.PAGE_TOKENS
 THINK, END_THINK, CALL, END_CALL = nr.THINK, nr.END_THINK, "<tool_call>", "</tool_call>"
 ENDS = ("<|im_end|>", "<|endoftext|>")
+END_OF_TURN = {"qwen3": "<|im_end|>", "llama3": "<|eot_id|>", "mistral": "</s>"}
 
 
 class ApiError(Exception):
@@ -161,8 +162,8 @@ class ChatVault:
 
 
 class NabiBackend:
-    """tools/nabi_run.py's engine. The tokenizer needs .special, .encode_text or nabi_run's internals,
-    and .decode_bytes."""
+    """tools/nabi_run.py's engine. The tokenizer is nabi_run's, or has .special, .encode_text and
+    .decode_bytes."""
     copies = True
 
     def __init__(self, engine, tokenizer, model, kind="cpu", spec=False, vault_load=None, vault_save=None):
@@ -170,8 +171,10 @@ class NabiBackend:
         self.spec, self.vault_load, self.vault_save = spec, vault_load, vault_save
         size = engine.info.vocab
         control = {i for s, i in tokenizer.special.items() if s.startswith("<|") and s.endswith("|>")}
+        control |= getattr(tokenizer, "control", set())
         self.tokens = [None if i in control else tokenizer.decode_bytes(i) or None for i in range(size)]
-        self.eos = tuple(tokenizer.special[s] for s in ENDS if s in tokenizer.special)
+        self.eos = tuple(tokenizer.special[s] for s in nr.END_TOKENS if s in tokenizer.special)
+        self.chat_format = getattr(tokenizer, "chat_format", "qwen3")
         if not self.eos:
             raise nr.RunError("the tokenizer has no end token")
         self.nothing = (C.c_float * size)(*[-math.inf] * size)
@@ -204,17 +207,18 @@ class NabiBackend:
         self.context = self.engine.options.max_seq or m.kv_tokens
         self.device, self.host, self.own = m.device, m.host, m.kv + m.scratch
 
-    def encode_text(self, text):
-        t = self.tok
+    def encode_text(self, text, first=False):
+        """Text in which control tokens mean nothing. first: nothing comes before it."""
         if not text:
             return []
-        if hasattr(t, "encode_text"):
-            return t.encode_text(text)
-        text = t.normalize("NFC", text) if t.nfc else text
-        return [i for word in t.words.findall(text) for i in t.bpe(word)]
+        if hasattr(self.tok, "encode_text"):
+            return self.tok.encode_text(text)
+        return self.tok.encode_piece(text, first)
 
     def encode(self, parts):
-        return common_encode(parts, self.tok.special, self.encode_text)
+        first = [True]  # the first piece starts the text, even if it is empty
+        ids = common_encode(parts, self.tok.special, lambda text: self.encode_text(text, bool(first and first.pop())))
+        return self.tok.with_bos(ids) if hasattr(self.tok, "with_bos") else ids
 
     def reset_context(self):
         self.drop_spec()
@@ -625,7 +629,7 @@ class MockBackend:
     token, the first allowed one of a fixed order is taken; it prefers tokens that close things."""
 
     WORDS = ['{"', '": ', '", "', '"}', '": "', "}\n", "\n\n", "the ", " mock", "ing "]
-    kind, copies = "mock", True
+    kind, copies, chat_format = "mock", True, "qwen3"
 
     def __init__(self, script=None, model="nabi-mock", delay=0.0, context=8192, frames=64):
         self.script, self.model, self.delay, self.context, self.frames = script or {}, model, delay, context, frames
@@ -723,7 +727,7 @@ class Slots:
     def __init__(self, backends):
         self.backends, first = backends, backends[0]
         self.tokens, self.eos, self.kind, self.model, self.encode = first.tokens, first.eos, first.kind, first.model, first.encode
-        self.context = min(b.context for b in backends)
+        self.context, self.chat_format = min(b.context for b in backends), first.chat_format
 
     def total(self, name):
         return dict(sum((collections.Counter(getattr(b, name)) for b in self.backends), collections.Counter()))
@@ -748,7 +752,7 @@ class Slots:
             b.close()
 
 
-# ---- Qwen3 chat template --------------------------------------------------------------------------------
+# ---- chat templates --------------------------------------------------------------------------------
 
 def content_text(content, where):
     if content is None:
@@ -804,9 +808,36 @@ def check_messages(messages):
     return out
 
 
-def render_chat(messages, tools, thinking):
-    """Qwen3's chat template as [(text, trusted)]. thinking: None leaves it to the model, True opens
+def render_simple(messages, tools, chat_format):
+    """The templates of Llama 3 and of Mistral 7B v0.3, for text without tools."""
+    if chat_format is None:
+        raise ApiError(400, "the tokenizer has no known chat format; use /v1/completions", "messages")
+    if tools or any(m["role"] == "tool" or m["calls"] for m in messages):
+        raise ApiError(400, "tools are only supported with Qwen3's chat format", "tools")
+    if chat_format == "llama3":
+        out = [("<|begin_of_text|>", True)]
+        for m in messages:
+            out += [(f"<|start_header_id|>{m['role']}<|end_header_id|>\n\n", True), (m["content"].strip(), False), ("<|eot_id|>", True)]
+        return out + [("<|start_header_id|>assistant<|end_header_id|>\n\n", True)]
+    system = messages[0]["content"] if messages[0]["role"] == "system" else None
+    turns = messages[system is not None:]
+    if len(turns) % 2 == 0 or any(m["role"] != ("assistant" if i % 2 else "user") for i, m in enumerate(turns)):
+        raise ApiError(400, "after an optional system message this model wants user and assistant in turn, user last", "messages")
+    out = [("<s>", True)]
+    for i, m in enumerate(turns):
+        if i % 2:
+            out += [(" ", True), (m["content"].strip(), False), ("</s>", True)]
+        else:  # the system message goes into the last question
+            text = m["content"] if system is None or i < len(turns) - 1 else f"{system}\n\n{m['content']}"
+            out += [("[INST] ", True), (text, False), ("[/INST]", True)]
+    return out
+
+
+def render_chat(messages, tools, thinking, chat_format="qwen3"):
+    """The chat template as [(text, trusted)]. thinking is Qwen3's: None leaves it to the model, True opens
     <think>, False writes an empty one."""
+    if chat_format != "qwen3":
+        return render_simple(messages, tools, chat_format)
     out = []
     say = lambda text, trusted=True: out.append((text, trusted))
     if tools:
@@ -881,14 +912,16 @@ class Splitter:
     """Feeds on pieces of text and returns events: ("reasoning", text), ("content", text) and
     ("tool", name, arguments). No piece of a tag or stop string ever leaks out."""
 
-    def __init__(self, mode="start", tools=False, stop=(), json_reply=False):
-        self.json_reply = json_reply
+    def __init__(self, mode="start", tools=False, stop=(), json_reply=False, drop_blank=False):
+        self.json_reply, self.drop_blank = json_reply, drop_blank  # drop_blank: a space at the very start
         self.mode, self.tools, self.stop = mode, tools, tuple(stop)
         self.buf, self.stopped = "", False
 
     def feed(self, text, final=False):
         if self.stopped:
             return []
+        if self.drop_blank and text:
+            text, self.drop_blank = text.removeprefix(" "), False
         self.buf += text
         out = []
         while not self.stopped and getattr(self, "in_" + self.mode)(out, final):
@@ -1146,6 +1179,8 @@ class Requests:
             raise ApiError(400, "chat_template_kwargs must be an object", "chat_template_kwargs")
         wish = kwargs.get("enable_thinking", body.get("enable_thinking"))
         thinking = bool(wish) if wish is not None else body.get("reasoning_effort") != "none" and self.defaults["thinking"]
+        chat_format = self.backend.chat_format
+        thinking = thinking and chat_format == "qwen3"
 
         phases = []
         if callable_ and (must or text):
@@ -1168,14 +1203,15 @@ class Requests:
 
         # Without a constraint the model opens <think> itself, as the official template has it.
         opened = thinking and bool(phases)
-        ids = self.backend.encode(render_chat(messages, shown, None if thinking and not opened else opened))
+        ids = self.backend.encode(render_chat(messages, shown, None if thinking and not opened else opened, chat_format))
         json_reply = bool(text and not must and not body.get("grammar"))
-        splitter = Splitter("think" if opened else "start", bool(callable_), self.stops(body), json_reply)
+        splitter = Splitter("think" if opened else "start", bool(callable_), self.stops(body), json_reply,
+                            drop_blank=chat_format == "mistral")
         job = self.job(body, ids, constraint, splitter)
         if getattr(self.backend, "chat_vault", None):
             # Prior assistant turns omit the thinking preamble. Snapshot through
             # the last complete message, leaving at least one token for logits.
-            end = self.backend.tok.special.get("<|im_end|>")
+            end = self.backend.tok.special.get(END_OF_TURN[chat_format])
             job.vault_at = next((i + 1 for i in range(len(ids) - 2, -1, -1) if ids[i] == end),
                                 len(ids) - 1 or None)
         return job, relaxed
