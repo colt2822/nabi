@@ -15,7 +15,7 @@ You get a command-line program without Python, and an OpenAI-compatible server t
 | of these, code that runs | 7/8 | 8/8 |
 | of these, exact answers | 17/18 | 18/18 |
 | Perplexity (20,245-tok suite) | 7.81 | **5.94** |
-| WikiText-2 PPL (raw test, ctx=2048, q8 KV) | **9.75** | — |
+| WikiText-2 PPL (raw test, ctx=2048, q8 KV) | **9.75** | **8.27** |
 | Measured on | RTX 3060 Ti, 8 GB | Tesla P40, 24 GB |
 | Decode, greedy | 61.7 tok/s | 15.9 tok/s |
 | Decode, `--spec`, editing code | 165.6 tok/s | 37.6 tok/s |
