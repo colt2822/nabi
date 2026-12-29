@@ -14,16 +14,27 @@ You get a command-line program without Python, and an OpenAI-compatible server t
 | Objective probes passed | 24/26 | **26/26** |
 | of these, code that runs | 7/8 | 8/8 |
 | of these, exact answers | 17/18 | 18/18 |
-| Perplexity | 7.81 | **5.94** |
+| Perplexity (20,245-tok suite) | 7.81 | **5.94** |
+| WikiText-2 PPL (raw test, ctx=2048, q8 KV) | **9.75** | — |
 | Measured on | RTX 3060 Ti, 8 GB | Tesla P40, 24 GB |
 | Decode, greedy | 61.7 tok/s | 15.9 tok/s |
 | Decode, `--spec`, editing code | 165.6 tok/s | 37.6 tok/s |
+| RTX 4090 (24 GB, greedy / `--spec`) | **125.0** / 126.9–138.2 tok/s | **60.0** / 64.1–71.9 tok/s |
+| NVIDIA L4 (24 GB, greedy / `--spec`) | **35.7** / 38.0–41.5 tok/s | **16.7** / 18.3–20.9 tok/s |
 
 See [About the numbers](#about-the-numbers) for what they do and do not show.
 
 ## Quickstart
 
 You need Linux on x86-64 with AVX2, a C compiler, make, zlib and Python 3.10 or newer. For a GPU, also a CUDA 12 toolkit and OpenSSL.
+
+One-line installer (clones, builds CPU or CUDA, and prints the quickstart):
+
+```bash
+curl -fsSL https://elyraon.com.co/nabi/install.sh | sh
+```
+
+Or build from source:
 
 ```bash
 sudo apt install build-essential zlib1g-dev libssl-dev
@@ -44,7 +55,7 @@ CPU and NVIDIA GPU:
 make -j2 nabi-cuda
 ```
 
-The default build has code for Pascal (`sm_61`: Tesla P40, GTX 10 series) and Ampere (`sm_86`, which RTX 40 cards also run). For
+The default build has code for Pascal (`sm_61`: Tesla P40, GTX 10 series), Ampere (`sm_86`), and Ada (`sm_89`: RTX 4090, NVIDIA L4). For
 another generation, or to build for one card only, set `NVCCFLAGS`:
 
 ```bash
@@ -150,6 +161,7 @@ console.log(reply.choices[0].message.content);
 - **Probes** are 26 short tasks with a checkable answer: 8 run the generated code and 18 compare an exact answer. This is a small test, not a general benchmark.
 - **Perplexity** is over 128 private passages (20,245 tokens). Compare it only with other numbers from this project.
 - **Loss from quantization:** on the same tests, the 14B in FP16 passes 25/26 with perplexity 7.37. The 32B in FP16 was not run, so its loss is not known.
+- **Greedy vs. interactive sampling:** greedy decoding was used solely for reproducible throughput and perplexity benchmarks. Interactive CLI (`nabi_run.py --chat`) and server (`nabi_serve.py`) runs default to Qwen3's recommended thinking settings (temperature 0.6, top-p 0.95, top-k 20) to avoid repetition loops.
 - **32B speeds** were measured on the file from before its final tuning, which has the same size and layout.
 - **`--spec` speeds** in the table are the best of five prompts. Over all five, the 14B averages 89.2 tok/s and the 32B 22.8.
 
@@ -188,8 +200,11 @@ make cuda-test    # GPU kernels against the C reference, no model needed
 | `tools/nabi_run.py` | Run one prompt |
 | `tools/nabi_serve.py` | OpenAI-compatible server |
 | `tools/nabi_inspect.py` | Check a file, or plan memory for a model |
+| `tools/nabi_gain.py` | Print local VRAM, speed, and RunPod downgrade savings (zero telemetry) |
 | `docs/NABI_V3_SPEC.md` | The file format |
 
 ## License
 
 The code is under the [MIT license](LICENSE). The model weights are separate and follow the Apache 2.0 license of Qwen3.
+
+Need custom 3.25-bit quantization or air-gapped local inference? Email Colt@elyraon.com.co.
