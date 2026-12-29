@@ -11,7 +11,7 @@ BASE    := -std=c11 -D_GNU_SOURCE -Iinclude
 # CUDA 13 dropped Pascal, so use a 12.x toolkit. nvcc 12.0 needs g++ 12 or older:
 #   make cuda-engine NVCCFLAGS='-O3 -gencode arch=compute_61,code=sm_61 -ccbin g++-12'
 NVCC      ?= nvcc
-NVCCFLAGS ?= -O3 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_86,code=sm_86
+NVCCFLAGS ?= -O3 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89
 
 BUILD    := build
 CLI      := $(BUILD)/nabi
