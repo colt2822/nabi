@@ -66,16 +66,29 @@ class Architecture:
     def qk_norm(self):
         return self.family == "qwen3"
 
+    @property
+    def unsupported(self):
+        """What the engines would compute differently, because the header cannot say it."""
+        out = []
+        if self.rope_scaling:
+            out.append(f"{self.rope_scaling.rope_type} rope_scaling")
+        if self.sliding_window and self.sliding_window < self.max_positions and (
+                self.layer_types is None or "sliding_attention" in self.layer_types):
+            out.append(f"sliding window of {self.sliding_window}")
+        return tuple(out)
+
     def header(self):
         """Only fields with a representation in the existing binary header."""
-        return dict(version=fmt.VERSION3, flags=fmt.TIED_EMBED if self.tied else 0,
+        flags = (fmt.TIED_EMBED if self.tied else 0) | (0 if self.qk_norm else fmt.NO_QK_NORM)
+        return dict(version=fmt.VERSION3, flags=flags,
                     rms_eps=self.rms_eps, rope_theta=self.rope_theta,
                     **{key: getattr(self, key) for key in DIMS})
 
     def metadata(self):
         return dict(header=self.header(), family=self.family, qk_norm=self.qk_norm,
                     rope_scaling=asdict(self.rope_scaling) if self.rope_scaling else None,
-                    sliding_window=self.sliding_window, layer_types=self.layer_types)
+                    sliding_window=self.sliding_window, layer_types=self.layer_types,
+                    unsupported=self.unsupported)
 
     def __post_init__(self):
         if self.family not in FAMILIES or type(self.tied) is not bool:
@@ -216,15 +229,16 @@ def map_tensor_name(name, arch):
         part = match[2]
         if part in fmt.projections(arch.header()):
             return name.removesuffix(".weight") + ".nabi_panels"
-        if part in fmt.norms(arch.header()) and (arch.qk_norm or part not in QK_NORMS):
+        if part in fmt.norms(arch.header(), arch.qk_norm):
             return name
     raise ValueError(f"unexpected {arch.family} tensor: {name}")
 
 
 def matching_profiles(header):
-    """Shape candidates only. The binary format carries no architecture identifier."""
+    """Shape candidates only. The binary format says whether there are QK norms, not which family it is."""
     return [name for name, arch in PROFILES.items()
-            if all(header[k] == getattr(arch, k) for k in DIMS if k != "max_positions")]
+            if all(header[k] == getattr(arch, k) for k in DIMS if k != "max_positions")
+            and arch.qk_norm == (not header["flags"] & fmt.NO_QK_NORM)]
 
 
 def memory_budget(arch, context=4096, kv_bytes=2, panel_bytes=fmt.PANEL3[fmt.P3125], batch=1):
@@ -234,8 +248,7 @@ def memory_budget(arch, context=4096, kv_bytes=2, panel_bytes=fmt.PANEL3[fmt.P31
     h = arch.header()
     matrices = sum(r * c for r, c in fmt.projections(h).values()) * arch.n_layers
     tables = arch.vocab * arch.hidden * (1 if arch.tied else 2)
-    norms = arch.hidden + arch.n_layers * sum(
-        n for part, n in fmt.norms(h).items() if arch.qk_norm or part not in QK_NORMS)
+    norms = arch.hidden + arch.n_layers * sum(fmt.norms(h, arch.qk_norm).values())
     weights = matrices // (fmt.ROWS * fmt.COLS) * panel_bytes + 2 * tables + 4 * norms
     sliding = arch.layer_types.count("sliding_attention") if arch.layer_types else arch.n_layers
     return dict(parameters=matrices + tables + norms,

@@ -1,8 +1,10 @@
 # NABI version 3 file format
 
 **Status: frozen.** A version 3 file written today must stay readable. Any change to the bytes described here needs a new `version`.
+A new flag changes no existing file, and readers that do not know it refuse the file.
 
-A `.nabi` file holds one Qwen3 model and is read in place with mmap. Version 3 stores the projection weights in 3.125 or 3.25 bits.
+A `.nabi` file holds one dense decoder model and is read in place with mmap: Qwen3, or Llama 3 and Mistral with the flag
+`NABI_FILE_NO_QK_NORM`. Version 3 stores the projection weights in 3.125 or 3.25 bits.
 The C definitions are in `include/nabi_block.h` (file) and `include/nabi_3bit_cpu.h` (panels).
 `tools/nabi_inspect.py` checks files against them.
 
@@ -58,8 +60,12 @@ The magic is the same in versions 1 and 3: read `version` to tell them apart. Ve
 |---|---:|---|
 | `NABI_FILE_HADAMARD` | 1 | inputs of a projection pass through a Hadamard transform first, section 5 |
 | `NABI_FILE_TIED_EMBED` | 2 | there is no `lm_head.weight`; the head is `model.embed_tokens.weight` |
+| `NABI_FILE_NO_QK_NORM` | 4 | there are no `q_norm` and `k_norm` tensors, and queries and keys are not normalized |
 
 A reader must refuse a file with any other flag.
+
+Positions are plain RoPE with `rope_theta`. The header cannot hold RoPE scaling (Llama 3.1 and later) or a sliding window (Mistral 7B
+v0.1), so a writer must refuse such models.
 
 ## 3. Tensor table
 
@@ -95,7 +101,7 @@ Tensors keep their Hugging Face names. A projection is named `<module>.nabi_pane
 |---|---|---|
 | `model.embed_tokens.weight` | Q4_0, Q8_0, F16, BF16 or F32 | `vocab` x `hidden` |
 | `model.layers.N.input_layernorm.weight` | F32 | 1 x `hidden` |
-| `model.layers.N.self_attn.q_norm.weight`, `k_norm` | F32 | 1 x `head_dim` |
+| `model.layers.N.self_attn.q_norm.weight`, `k_norm` | F32; absent with `NABI_FILE_NO_QK_NORM` | 1 x `head_dim` |
 | `model.layers.N.post_attention_layernorm.weight` | F32 | 1 x `hidden` |
 | `model.layers.N.self_attn.q_proj.nabi_panels` | panels | `heads * head_dim` x `hidden` |
 | `model.layers.N.self_attn.k_proj.nabi_panels`, `v_proj` | panels | `kv_heads * head_dim` x `hidden` |

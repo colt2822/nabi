@@ -360,9 +360,9 @@ struct gemv_args {
     float *y;         /* OUT_PLAIN: [matrix][k][32 * its outs] */
     /* OUT_QKV: the outputs are heads of q, then of k, then of v */
     const step_info *step;
-    const float *norm_q, *norm_k;
-    float *q;         /* [k][heads][DIM] after norm and RoPE */
-    float *sketch;    /* [k][heads + kv_heads][DIM] after the norm, before RoPE; or NULL */
+    const float *norm_q, *norm_k; /* NULL without QK norms */
+    float *q;         /* [k][heads][DIM] after the norm, if any, and RoPE */
+    float *sketch;    /* [k][heads + kv_heads][DIM] after the norm, if any, before RoPE; or NULL */
     kv_cache kv;
     int32_t layer;
     float eps;
@@ -386,7 +386,7 @@ __device__ __forceinline__ void kv_put_q8(int8_t *code, __half *scale, float x, 
     if (lane == 0) *scale = h;
 }
 
-/* Heads of 128 rows out of the block's shared memory: QK-RMSNorm, RoPE, KV store. Warp = token. */
+/* Heads of 128 rows out of the block's shared memory: QK-RMSNorm if the model has it, RoPE, KV store. Warp = token. */
 __device__ __forceinline__ void finish_head(const gemv_args &a, const float *x_in, int head, int t, int lane) {
     const int kind = head < a.kv.heads ? 0 : head < a.kv.heads + a.kv.kv_heads ? 1 : 2;
     float x[4];
@@ -394,11 +394,14 @@ __device__ __forceinline__ void finish_head(const gemv_args &a, const float *x_i
     for (int j = 0; j < 4; j++) x[j] = x_in[lane + 32 * j];
     if (kind < 2) {
         const float *weight = kind ? a.norm_k : a.norm_q;
-        float sq = warp_sum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
-        float scale = 1.0f / sqrtf(sq / DIM + a.eps);
+        if (weight) {
+            float sq = warp_sum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+            float scale = 1.0f / sqrtf(sq / DIM + a.eps);
+#pragma unroll
+            for (int j = 0; j < 4; j++) x[j] = x[j] * scale * weight[lane + 32 * j];
+        }
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-            x[j] = x[j] * scale * weight[lane + 32 * j];
             if (a.sketch) a.sketch[(t * (a.kv.heads + a.kv.kv_heads) + head) * DIM + lane + 32 * j] = x[j];
         }
 #pragma unroll

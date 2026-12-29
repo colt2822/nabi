@@ -244,7 +244,7 @@ enum { NORM_IN, NORM_POST, NORM_Q, NORM_K, N_NORM };
 
 typedef struct {
     const void *p[N_PROJ];
-    const float *norm[N_NORM];
+    const float *norm[N_NORM]; /* NORM_Q and NORM_K are NULL without QK norms */
 } layer;
 
 typedef struct {
@@ -387,7 +387,7 @@ static const char *configure(nabi_run *r, const nabi_run_shape *s) {
     nabi_run_memory *m = &r->mem;
     const uint64_t weights = (uint64_t)r->hidden * (2 * r->att + 2 * r->kv + 3 * (uint64_t)r->inter);
     m->panels = mul(mul(weights / NABI_WEIGHTS, NABI_PANEL_BYTES), s->n_layers);
-    m->norms = (s->n_layers * (2 * (uint64_t)r->hidden + 2 * r->dim) + r->hidden) * sizeof(float);
+    m->norms = (s->n_layers * (2 * (uint64_t)r->hidden + (s->no_qk_norm ? 0 : 2 * r->dim)) + r->hidden) * sizeof(float);
     m->embed = embed;
     m->head = head;
     m->kv_page = (uint64_t)PAGE * s->n_layers * 2 * r->kv_heads * r->kv_row;
@@ -606,7 +606,7 @@ static int attention(nabi_run *r, unsigned l) {
 
     for (size_t j = 0; j < r->kv_heads; j++) {
         float *key = r->kvec + j * d;
-        rms_norm(key, w->norm[NORM_K], d, r->eps, key);
+        if (w->norm[NORM_K]) rms_norm(key, w->norm[NORM_K], d, r->eps, key);
         if (sketch) axpy_scalar(1, key, r->key_sum + j * d, d);
         rope(r, key);
         if (kv_store(r, kv_offset(r, l, 0, j), key) || kv_store(r, kv_offset(r, l, 1, j), r->vvec + j * d))
@@ -614,7 +614,7 @@ static int attention(nabi_run *r, unsigned l) {
     }
     for (size_t j = 0; j < r->heads; j++) {
         float *query = r->qv + j * d;
-        rms_norm(query, w->norm[NORM_Q], d, r->eps, query);
+        if (w->norm[NORM_Q]) rms_norm(query, w->norm[NORM_Q], d, r->eps, query);
         if (sketch) axpy_scalar(1, query, r->query_sum + j / share * d, d);
         rope(r, query);
     }
@@ -1362,10 +1362,6 @@ static int verify_file(const nabi_run *r, int threads, char *err, size_t len) {
     const nabi_file_header *h = nabi_file_info(r->file);
     const nabi_file_tensor *toc = (const void *)(h + 1);
     const long n = (long)h->n_tensors;
-    if (h->flags & ~(uint32_t)(NABI_FILE_HADAMARD | NABI_FILE_TIED_EMBED)) {
-        set_error(err, len, "the model file has unknown flags 0x%x", h->flags);
-        return -1;
-    }
     /* Used as a float; with 0 an all-zero embedding row would divide by zero. */
     if (!isfinite((float)h->rms_eps) || !((float)h->rms_eps > 0) || !isfinite(h->rope_theta)) {
         set_error(err, len, "the model file has a bad rms_eps (%g) or rope_theta (%g)", h->rms_eps, h->rope_theta);
@@ -1468,6 +1464,8 @@ static int find_layers(nabi_run *r, char *err, size_t len) {
             if (!r->layers[l].p[i]) return -1;
         }
         for (int i = 0; i < N_NORM; i++) {
+            r->layers[l].norm[i] = NULL;
+            if (r->s.no_qk_norm && (i == NORM_Q || i == NORM_K)) continue;
             snprintf(name, sizeof name, "model.layers.%u.%s.weight", l, norm[i].name);
             r->layers[l].norm[i] = find(r, name, NABI_DTYPE_F32, 1, norm[i].n, err, len);
             if (!r->layers[l].norm[i]) return -1;
@@ -1523,7 +1521,8 @@ nabi_run *nabi_run_open(const nabi_run_options *o, char *err, size_t len) {
     const nabi_run_shape shape = {
         h->n_layers, h->hidden, h->intermediate, h->heads, h->kv_heads, h->head_dim, h->vocab,
         r->embed.dtype, tied ? 0 : r->head.dtype, o->kv_dtype ? o->kv_dtype : NABI_DTYPE_F16,
-        o->embed_on_host != 0, h->max_positions, o->kv_budget_bytes, o->max_seq};
+        o->embed_on_host != 0, h->max_positions, o->kv_budget_bytes, o->max_seq,
+        (h->flags & NABI_FILE_NO_QK_NORM) != 0};
     const char *why = configure(r, &shape);
     if (why) {
         set_error(err, len, "%s", why);

@@ -153,6 +153,16 @@ console.log(reply.choices[0].message.content);
 - **32B speeds** were measured on the file from before its final tuning, which has the same size and layout.
 - **`--spec` speeds** in the table are the best of five prompts. Over all five, the 14B averages 89.2 tok/s and the 32B 22.8.
 
+## Other architectures
+
+The engines also run Llama 3 and Mistral layers: the same block as Qwen3, without the RMS norms of queries and keys. The file says so
+with the flag `NABI_FILE_NO_QK_NORM`, and `rope_theta` is read from its header. There are no published files of these models yet.
+
+- `python3 tools/nabi_inspect.py arch path/to/config.json --json` shows the header of a model, and under `unsupported` what the format cannot hold:
+  the RoPE scaling of Llama 3.1 and later, and sliding windows.
+- The tokenizer and the chat template are Qwen3's. For other models, give `--prompt` token ids, such as `1,2,3`.
+- The GPU engine needs a `head_dim` of 128.
+
 ## Tests
 
 ```bash

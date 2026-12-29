@@ -1,5 +1,6 @@
 /*
- * nabi_block.h - the .nabi model file and a Qwen3 decoder block that runs from it.
+ * nabi_block.h - the .nabi model file and a dense decoder block that runs from it: Qwen3, or Llama 3 and
+ * Mistral, which are the same block without the RMS norms of queries and keys (NABI_FILE_NO_QK_NORM).
  *
  * A .nabi file (docs/NABI_V3_SPEC.md) is used in place through
  * mmap. Everything is little-endian and every tensor starts on a 64-byte boundary:
@@ -38,6 +39,8 @@ enum {
 
     NABI_FILE_HADAMARD = 1,   /* y = Q (H x), H = orthonormal Sylvester order 128 */
     NABI_FILE_TIED_EMBED = 2, /* lm_head is model.embed_tokens.weight */
+    NABI_FILE_NO_QK_NORM = 4, /* no q_norm and k_norm tensors: Llama 3, Mistral */
+    NABI_FILE_FLAGS = 7,      /* all of the above; nabi_file_open() refuses any other */
 
     NABI_DTYPE_PANELS = 1,
     NABI_DTYPE_F32 = 2,

@@ -3,7 +3,7 @@ import struct
 
 ROWS, COLS, PANEL_BYTES, ALIGN = 32, 128, 1088, 64
 MAGIC, VERSION, ENDIAN = b"NABIBIN1", 1, 0x01020304
-HADAMARD, TIED_EMBED = 1, 2
+HADAMARD, TIED_EMBED, NO_QK_NORM = 1, 2, 4
 PANELS, F32, F16, BF16, Q4_0, Q8_0, P3125, P3250 = 1, 2, 3, 4, 5, 6, 7, 8
 VERSION3, CODES3 = 3, 1536  # bytes of codes in a 3-bit panel; then 32 scales, or 32 per 64 inputs
 PANEL3 = {P3125: 1600, P3250: 1664}  # bytes per panel
@@ -20,14 +20,16 @@ def projections(d):
             "mlp.down_proj": (h, inter)}
 
 
-def norms(d):
-    return {"input_layernorm": d["hidden"], "self_attn.q_norm": d["head_dim"],
-            "self_attn.k_norm": d["head_dim"], "post_attention_layernorm": d["hidden"]}
+def norms(d, qk_norm=True):
+    """{name inside a layer: length}; Llama 3 and Mistral have no norms of queries and keys"""
+    qk = {"self_attn.q_norm": d["head_dim"], "self_attn.k_norm": d["head_dim"]} if qk_norm else {}
+    return {"input_layernorm": d["hidden"], **qk, "post_attention_layernorm": d["hidden"]}
 
 
-def valid_v3_count(layers, count):
-    # Four norms and seven projections per layer, plus up to three global tensors.
-    return layers > 0 and 11 * layers <= count <= 11 * layers + 3
+def valid_v3_count(layers, count, qk_norm=True):
+    # Four norms, or two, and seven projections per layer, plus up to three global tensors.
+    least = (11 if qk_norm else 9) * layers
+    return layers > 0 and least <= count <= least + 3
 
 
 def align(n):

@@ -1,4 +1,4 @@
-/* Single-token Qwen3 decoder block on NABI panels, run in place from a mapped .nabi file.
+/* Single-token dense decoder block (Qwen3, Llama 3, Mistral) on NABI panels, run in place from a mapped .nabi file.
  *
  *     h = x + O(attention(Q(n), K(n), V(n)))        n = input_layernorm(x)
  *     y = h + down(silu(gate(m)) * up(m))           m = post_attention_layernorm(h)
@@ -50,6 +50,7 @@ static const char *check_header(const nabi_file_header *h, uint64_t size) {
     if (h->endian != NABI_FILE_ENDIAN) return "wrong byte order";
     const int three = h->version == NABI_FILE_VERSION_3BIT;
     if (h->version != NABI_FILE_VERSION && !three) return "unsupported version";
+    if (h->flags & ~(uint32_t)NABI_FILE_FLAGS) return "unknown flags"; /* they may change the forward pass */
     if (h->header_bytes != sizeof *h || h->tensor_bytes != sizeof(nabi_file_tensor) ||
         h->panel_rows != NABI_ROWS || h->panel_cols != NABI_COLS ||
         (three ? h->panel_bytes != NABI_P3125_BYTES && h->panel_bytes != NABI_P3250_BYTES
@@ -511,7 +512,7 @@ struct nabi_block {
     void (*axpy)(float, const float *, float *, size_t);
 
     const void *q, *k, *v, *o, *gate, *up, *down; /* into the mapped file */
-    const float *norm_in, *norm_post, *norm_q, *norm_k;
+    const float *norm_in, *norm_post, *norm_q, *norm_k; /* the last two are NULL without QK norms */
     int three, scales; /* version 3: INT8 activations and 3-bit panels */
 
     void *arena; /* everything below */
@@ -609,7 +610,8 @@ static void attention(nabi_block *b) {
     }
     for (size_t j = 0; j < b->kv_heads; j++) {
         float *key = b->ktmp;
-        rms_norm(b->kv + j * d, b->norm_k, d, b->eps, key);
+        if (b->norm_k) rms_norm(b->kv + j * d, b->norm_k, d, b->eps, key);
+        else memcpy(key, b->kv + j * d, d * sizeof *key);
         rope(b, key);
         uint8_t *kdst = kc + (j * b->max_seq + b->pos) * b->kv_row;
         uint8_t *vdst = vc + (j * b->max_seq + b->pos) * b->kv_row;
@@ -628,7 +630,7 @@ static void attention(nabi_block *b) {
         float *query = b->qv + j * d, *out = b->att + j * d;
         const uint8_t *keys = kc + j / share * b->max_seq * b->kv_row;
         const uint8_t *values = vc + j / share * b->max_seq * b->kv_row;
-        rms_norm(query, b->norm_q, d, b->eps, query);
+        if (b->norm_q) rms_norm(query, b->norm_q, d, b->eps, query);
         rope(b, query);
 
         float max = -INFINITY, total = 0;
@@ -775,8 +777,9 @@ nabi_block *nabi_block_new(const nabi_file *f, unsigned layer, size_t max_seq, n
           PANELS(v, "self_attn.v_proj", K, H) && PANELS(o, "self_attn.o_proj", H, A) &&
           PANELS(gate, "mlp.gate_proj", I, H) && PANELS(up, "mlp.up_proj", I, H) &&
           PANELS(down, "mlp.down_proj", H, I) && NORM(norm_in, "input_layernorm", H) &&
-          NORM(norm_post, "post_attention_layernorm", H) && NORM(norm_q, "self_attn.q_norm", D) &&
-          NORM(norm_k, "self_attn.k_norm", D))) {
+          NORM(norm_post, "post_attention_layernorm", H) &&
+          (c->flags & NABI_FILE_NO_QK_NORM ||
+           (NORM(norm_q, "self_attn.q_norm", D) && NORM(norm_k, "self_attn.k_norm", D))))) {
         free(b);
         return NULL;
     }

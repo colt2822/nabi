@@ -774,6 +774,7 @@ int load_weights(nabi_cuda *e, arena &a, uploader *up, char *err, size_t len) {
     const char *const norms[N_NORM] = {"input_layernorm", "post_attention_layernorm", "self_attn.q_norm",
                                        "self_attn.k_norm"};
     const size_t norm_len[N_NORM] = {H, H, DIM, DIM};
+    const bool qk_norm = !(nabi_file_info(f)->flags & NABI_FILE_NO_QK_NORM);
 
     auto put = [&](const void *from, uint64_t bytes, uint8_t **to) {
         *to = a.take<uint8_t>(bytes);
@@ -821,8 +822,11 @@ int load_weights(nabi_cuda *e, arena &a, uploader *up, char *err, size_t len) {
     for (size_t l = 0; l < d.layers; l++) {
         layer &w = e->layers[l];
         const std::string prefix = "model.layers." + std::to_string(l) + ".";
-        for (int i = 0; i < N_NORM; i++)
+        for (int i = 0; i < N_NORM; i++) {
+            w.norm[i] = nullptr;
+            if (!qk_norm && (i == NORM_Q || i == NORM_K)) continue;
             if (norm(prefix + norms[i] + ".weight", norm_len[i], &w.norm[i])) return -1;
+        }
         if (make_job(prefix, Q, 3, true, &w.qkv) || make_job(prefix, O, 1, false, &w.o) ||
             make_job(prefix, GATE, 2, true, &w.gate_up) || make_job(prefix, DOWN, 1, false, &w.down))
             return -1;
@@ -857,6 +861,7 @@ int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len)
     shape.heads = h->heads, shape.kv_heads = h->kv_heads, shape.head_dim = h->head_dim, shape.vocab = h->vocab;
     shape.embed_dtype = embed->dtype, shape.head_dtype = head->dtype, shape.max_seq = o->max_seq;
     shape.max_positions = h->max_positions;
+    shape.no_qk_norm = (h->flags & NABI_FILE_NO_QK_NORM) != 0;
     if (o->kv_quant > NABI_CUDA_KV_Q4) {
         set_error(err, len, "kv_quant = %u is not 0 (F16), 1 (Q8_0) or 2 (Q4_0)", o->kv_quant);
         return -1;
@@ -1185,7 +1190,7 @@ int nabi_cuda_plan_panels(const nabi_run_shape *s, uint32_t panels, uint64_t bud
     const size_t shapes[N_PROJ][2] = {{d.att, d.hidden}, {d.kv, d.hidden}, {d.kv, d.hidden}, {d.hidden, d.att},
                                       {d.inter, d.hidden}, {d.inter, d.hidden}, {d.hidden, d.inter}};
     for (const auto &p : shapes) m.panels += d.layers * pad256((uint64_t)p[0] * p[1] / NABI_WEIGHTS * panel_bytes(panels));
-    m.norms = d.layers * (2 * pad256(d.hidden * 4) + 2 * pad256(DIM * 4)) + pad256(d.hidden * 4);
+    m.norms = d.layers * (2 * pad256(d.hidden * 4) + (s->no_qk_norm ? 0 : 2 * pad256(DIM * 4))) + pad256(d.hidden * 4);
     m.head = pad256((uint64_t)d.vocab * d.hidden) + pad256((uint64_t)d.vocab * (d.hidden / 32) * 2);
     m.overlay = overlay_bytes;
     /* A multiple of 256: a key and a value block have 8192 bytes, 4352 with Q8_0 or 2304 with Q4_0. */

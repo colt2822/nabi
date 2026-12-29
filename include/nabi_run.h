@@ -118,6 +118,7 @@ typedef struct {
                                          head is tied, since every token reads all of it */
     uint32_t max_positions;           /* the model's limit; 0 = none */
     uint64_t kv_budget_bytes, max_seq;
+    uint32_t no_qk_norm;              /* nonzero: the file has NABI_FILE_NO_QK_NORM */
 } nabi_run_shape;
 
 /* Exact sizes of what the engine stores, computed and not measured. `device` is what a card

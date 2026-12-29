@@ -41,7 +41,7 @@ from array import array
 from collections import Counter
 
 import nabi_arch
-from nabi_format import (ALIGN, BF16, COLS, ENDIAN, ENTRY, F16, F32, HADAMARD, HEADER, MAGIC, CODES3, P3125, P3250,
+from nabi_format import (ALIGN, BF16, COLS, ENDIAN, ENTRY, F16, F32, HADAMARD, HEADER, MAGIC, CODES3, NO_QK_NORM, P3125, P3250,
                          PANEL3, PANEL_BYTES, PANELS, Q4_0, Q8_0, ROWS, TIED_EMBED, VERSION, VERSION3, align, norms,
                          projections, valid_v3_count)
 
@@ -75,7 +75,7 @@ def check_header(h, size):
     end = HEADER.size + ENTRY.size * h["n_tensors"]
     if h["data_offset"] % ALIGN or not end <= h["data_offset"] <= size:
         out.append(f"header: data_offset {h['data_offset']} is misaligned or outside [{end}, {size}]")
-    if three and not valid_v3_count(h["n_layers"], h["n_tensors"]):
+    if three and not valid_v3_count(h["n_layers"], h["n_tensors"], not h["flags"] & NO_QK_NORM):
         out.append(f"header: invalid v3 tensor count {h['n_tensors']} for {h['n_layers']} layers")
     if not h["n_tensors"]:
         out.append("header: no tensors")
@@ -120,18 +120,14 @@ def check_entry(t, h, size):
 def check_inventory(h, tensors):
     """Compare names, kinds and shapes with what the exporter writes. Returns (errors, warnings)."""
     errors, warnings = [], []
-    qk = (h["version"] != VERSION3
-          or any(t["name"].endswith((".q_norm.weight", ".k_norm.weight")) for t in tensors)
-          or any(nabi_arch.PROFILES[k].qk_norm for k in nabi_arch.matching_profiles(h)))
+    qk = not h["flags"] & NO_QK_NORM
     count = h["n_layers"] * (11 if qk else 9)
     if count > len(tensors):  # also bounds the loop below
         return [f"{h['n_layers']} layers need {count} tensors, the table has {len(tensors)}"], []
     want = {}
     panels = next((c for c, n in PANEL3.items() if n == h["panel_bytes"]), PANELS) if h["version"] == VERSION3 else PANELS
     for i in range(h["n_layers"]):
-        for part, n in norms(h).items():
-            if not qk and part in nabi_arch.QK_NORMS:
-                continue
+        for part, n in norms(h, qk).items():
             want[f"model.layers.{i}.{part}.weight"] = ((F32,), 1, n)
         for part, shape in projections(h).items():
             want[f"model.layers.{i}.{part}.nabi_panels"] = ((panels,), *shape)
@@ -142,6 +138,8 @@ def check_inventory(h, tensors):
     if missing:
         errors.append(f"{len(missing)} tensors are missing: {', '.join(missing[:4])}")
     extra = [n for n in names if n not in want and n not in optional]
+    if not qk and any(n.endswith((".q_norm.weight", ".k_norm.weight")) for n in extra):
+        errors.append("the no-QK-norm flag is set but the file has q_norm or k_norm tensors")
     if extra:
         warnings.append(f"{len(extra)} unexpected tensors: {', '.join(extra[:4])}")
     for name, (dtypes, rows, cols) in {**want, **optional}.items():
@@ -487,10 +485,10 @@ def audit(f, size, report, data, sha, verify):
         errors.append(f"header is truncated to {len(head)} bytes")
         return
     h = report["header"] = dict(zip(HEADER_FIELDS, HEADER.unpack(head)[1:]))
-    report["flags"] = [n for bit, n in ((HADAMARD, "hadamard"), (TIED_EMBED, "tied_embed")) if h["flags"] & bit]
+    report["flags"] = [n for bit, n in ((HADAMARD, "hadamard"), (TIED_EMBED, "tied_embed"), (NO_QK_NORM, "no_qk_norm")) if h["flags"] & bit]
     header_errors = check_header(h, size)
     errors += header_errors
-    if h["flags"] & ~(HADAMARD | TIED_EMBED):
+    if h["flags"] & ~(HADAMARD | TIED_EMBED | NO_QK_NORM):
         warnings.append(f"header: unknown flags {h['flags']:#x}")
     if any(head[-132:]):
         warnings.append("header: reserved bytes are not zero")
@@ -670,8 +668,7 @@ def arch_main(argv):
             if h["version"] != VERSION3 or a.panel_bytes:
                 ap.error("expected a v3 file without a panel size override")
             # Scaling and window policy cannot be recovered from a binary header.
-            qk = any(t["name"].endswith(".q_norm.weight") for t in report["tensors"])
-            meta = dict(header=h, qk_norm=qk, candidates=nabi_arch.matching_profiles(h),
+            meta = dict(header=h, qk_norm=not h["flags"] & NO_QK_NORM, candidates=nabi_arch.matching_profiles(h),
                         cache_policy="full context (window unknown)")
             weights = sum(t["bytes"] for t in report["tensors"])
             context = min(4096, h["max_positions"] or 4096) if a.context is None else a.context

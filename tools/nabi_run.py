@@ -112,7 +112,7 @@ class Shape(C.Structure):
     _fields_ = [(n, u32) for n in ("n_layers", "hidden", "intermediate", "heads", "kv_heads", "head_dim",
                                    "vocab", "embed_dtype", "head_dtype", "kv_dtype", "embed_on_host",
                                    "max_positions")]
-    _fields_ += [("kv_budget_bytes", u64), ("max_seq", u64)]
+    _fields_ += [("kv_budget_bytes", u64), ("max_seq", u64), ("no_qk_norm", u32)]
 
 
 class Memory(C.Structure):

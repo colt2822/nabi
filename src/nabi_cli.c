@@ -555,7 +555,7 @@ static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, uint32_t
         .embed_dtype = embed ? embed->dtype : 0, .head_dtype = NABI_DTYPE_Q8_0,
         .kv_dtype = o->kv_quant == NABI_CUDA_KV_Q4 ? NABI_DTYPE_Q4_0 : o->kv_quant ? NABI_DTYPE_Q8_0 : NABI_DTYPE_F16,
         .max_positions = h->max_positions, .kv_budget_bytes = (uint64_t)llround(o->kv_budget_mb * 1e6),
-        .max_seq = o->max_seq
+        .max_seq = o->max_seq, .no_qk_norm = (h->flags & NABI_FILE_NO_QK_NORM) != 0
     };
     nabi_file_close(f);
     nabi_cuda_vram v;
