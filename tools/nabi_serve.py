@@ -41,7 +41,7 @@ verification. Single-slot CPU chat keeps up to four temporary prompt snapshots f
 with FP16, Q8 or Q4 KV. Explicit vault paths and Bitrip-KV disable automatic snapshots.
 --kv-quant q8 and q4, and --kv-vault-save / --kv-vault-load, work on both backends.
 
-The /api endpoints speak Ollama's protocol: they stream NDJSON unless "stream" is false. A name other
+The /api/chat and /api/generate endpoints stream Ollama NDJSON unless "stream" is false. A name other
 than the loaded model's is a 404; no name means the loaded model. The options temperature, top_p, top_k,
 min_p (0 only), seed, stop, num_predict, presence_penalty and frequency_penalty work. Others, such as
 num_ctx and repeat_penalty, have no effect and are named in the X-Nabi-Ignored-Options header.
@@ -49,10 +49,10 @@ num_ctx and repeat_penalty, have no effect and are named in the X-Nabi-Ignored-O
 model stays loaded. Models cannot be pulled, created or deleted. The digest in /api/tags identifies the
 file by name, size and time; it is not a hash of its contents.
 
-The server listens on 127.0.0.1. Any other address needs --api-key (or NABI_API_KEY). With a key, every
+The server listens on 127.0.0.1. A non-loopback bind needs --api-key (or NABI_API_KEY). With a key, every
 endpoint wants "Authorization: Bearer KEY", all of /v1, /api and /metrics included. Only /health and the
 page at / and /ui are open: the page is static, holds no data and asks for the key itself.
-Requests from web pages of other origins are refused, and without a key so are Host headers that do not
+Other browser origins need --cors-origin, and without a key the server refuses Host headers that do not
 name this machine (DNS rebinding).
 """
 import argparse
@@ -84,6 +84,7 @@ from queue import Empty, SimpleQueue
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nabi_batch_scheduler as nb  # noqa: E402
+import nabi_format as fmt  # noqa: E402
 import nabi_grammar as ng  # noqa: E402
 import nabi_run as nr  # noqa: E402
 import nabi_webui  # noqa: E402
@@ -803,7 +804,10 @@ def check_messages(messages):
         where = f"messages[{i}]"
         if not isinstance(m, dict):
             raise ApiError(400, "a message must be an object", where)
-        role = {"developer": "system", "function": "tool"}.get(m.get("role"), m.get("role"))
+        role = m.get("role")
+        if not isinstance(role, str):
+            raise ApiError(400, "role must be a string", f"{where}.role")
+        role = {"developer": "system", "function": "tool"}.get(role, role)
         if role not in ("system", "user", "assistant", "tool"):
             raise ApiError(400, f"unknown role {role!r}", f"{where}.role")
         new = {"role": role, "content": content_text(m.get("content"), f"{where}.content"), "calls": [], "reasoning": None}
@@ -815,7 +819,10 @@ def check_messages(messages):
                 new["reasoning"] = reasoning
                 if new["content"].lstrip().startswith(THINK):  # the client sent it twice
                     new["content"] = nr.split_think(new["content"])[1]
-            for call in m.get("tool_calls") or []:
+            calls = m.get("tool_calls")
+            if calls is not None and not isinstance(calls, list):
+                raise ApiError(400, "tool_calls must be a list", f"{where}.tool_calls")
+            for call in calls or []:
                 f = call.get("function") if isinstance(call, dict) else None
                 if not isinstance(f, dict) or not isinstance(f.get("name"), str):
                     raise ApiError(400, "a tool call needs function.name", f"{where}.tool_calls")
@@ -1240,9 +1247,14 @@ class Requests:
 
     def ollama(self, body):
         """What /api/chat and /api/generate have in common."""
-        options = body.get("options") or {}
+        options = body.get("options")
+        if options is None:
+            options = {}
         if not isinstance(options, dict):
             raise ApiError(400, "options must be an object", "options")
+        for key in ("logprobs", "top_logprobs"):
+            if body.get(key):
+                raise ApiError(400, f"{key} is not supported", key)
         out = {k: options[k] for k in self.OLLAMA_OPTIONS if options.get(k) is not None}
         limit = number(options, "num_predict", 0, -2, 1 << 31, True)
         if limit > 0:  # otherwise as much as fits, or --max-tokens
@@ -1264,23 +1276,34 @@ class Requests:
         return out
 
     def ollama_chat(self, body):
-        messages = body["messages"]
+        out = self.ollama(body)
+        messages = body.get("messages")
+        if messages is not None and not isinstance(messages, list):
+            raise ApiError(400, "messages must be a list", "messages")
+        if not messages:
+            return None, []  # a load request
         for i, m in enumerate(messages):
             if isinstance(m, dict) and m.get("images"):
                 raise ApiError(400, "images are not supported; this is a text model", f"messages[{i}].images")
+            if isinstance(m, dict) and m.get("thinking") is not None and not isinstance(m["thinking"], str):
+                raise ApiError(400, "thinking must be a string", f"messages[{i}].thinking")
         messages = [{**m, "reasoning_content": m["thinking"]} if isinstance(m, dict) and m.get("thinking") else m for m in messages]
-        return self.chat({**self.ollama(body), "messages": messages, "tools": body.get("tools")})
+        return self.chat({**out, "messages": messages, "tools": body.get("tools")})
 
     def ollama_generate(self, body):
         for key in ("images", "context", "suffix", "template"):
             if body.get(key):
                 raise ApiError(400, f"{key} is not supported", key)
-        prompt, system, raw = body["prompt"], body.get("system") or "", body.get("raw") or False
-        if not isinstance(system, str):
+        prompt, system, raw = body.get("prompt"), body.get("system"), body.get("raw")
+        if prompt is not None and not isinstance(prompt, str):
+            raise ApiError(400, "prompt must be a string", "prompt")
+        if system is not None and not isinstance(system, str):
             raise ApiError(400, "system must be a string", "system")
-        if not isinstance(raw, bool):
+        if raw is not None and not isinstance(raw, bool):
             raise ApiError(400, "raw must be a boolean", "raw")
         out = self.ollama(body)
+        if not prompt:
+            return None, []  # a load request
         if raw:
             if system:
                 raise ApiError(400, "system has no effect with raw; put it into the prompt", "system")
@@ -1321,7 +1344,8 @@ class GpuProbe:
 
         def value(text):
             try:
-                return float(text)
+                reading = float(text)
+                return reading if math.isfinite(reading) else None
             except ValueError:  # [N/A]
                 return None
         return [{"name": row[1], **dict(zip(self.NAMES, map(value, row[2:])))} for row in gpus if not mine or row[0] in mine]
@@ -1375,6 +1399,7 @@ class Metrics:
 
     def snapshot(self, server):
         b, s = server.backend, server.scheduler
+        defaults = server.requests.defaults
         gpus = server.gpu.get() if server.gpu else []
         (depth, active), batch = s.load(), s.batch()  # may wait for a lock under which requests are counted
         with self.lock:
@@ -1398,6 +1423,8 @@ class Metrics:
                 "kv_pages": {**b.kv, "written": pages, "resident": resident},
                 "kv_tokens": kv_tokens(b, pages),
                 "draft_tokens": dict(getattr(b, "draft", {"proposed": 0, "accepted": 0})),
+                "defaults": {"temperature": defaults["temperature"],
+                             "thinking": defaults["thinking"] if b.chat_format == "qwen3" else None},
                 "backend": b.kind, "model": b.model, "uptime_seconds": time.time() - self.started,
                 **({"batch": batch} if batch else {}),
                 **({"gpu": gpus} if gpus else {}),
@@ -1764,15 +1791,19 @@ class Disconnected(Exception):
 
 
 LOCAL = {"localhost", "127.0.0.1", "::1"}
-PUBLIC = {"/", "/ui", "/health"}  # no API key needed
+PUBLIC = {"/", "/ui", "/health"}  # GET and HEAD only
 
 
-def host_of(value):
-    """The host name in a Host or Origin header."""
-    try:
-        return urllib.parse.urlsplit(value if "//" in value else "//" + value).hostname
-    except ValueError:
-        return None
+def check_listener(host, port, key):
+    """Apply the same checks to direct Server users and to command-line startup."""
+    if not host or any(c.isspace() for c in host):
+        raise ValueError("--host must be an address or a hostname")
+    if not 0 <= port <= 65535:
+        raise ValueError("--port must be between 0 and 65535")
+    if host not in LOCAL and not key:
+        raise ValueError(f"listening on {host} needs an API key; set --api-key or NABI_API_KEY")
+    if key and not re.fullmatch(r"[!-~]+", key):
+        raise ValueError("the API key must contain only printable ASCII characters without spaces")
 
 
 def rfc3339(seconds):
@@ -1795,6 +1826,7 @@ class Handler(BaseHTTPRequestHandler):
     def headers_for(self, status, kind, extra=()):
         self.send_response(status)
         self.send_header("Content-Type", kind)
+        self.send_header("X-Content-Type-Options", "nosniff")
         origin = self.headers.get("Origin")
         if origin and self.origin_ok(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
@@ -1816,21 +1848,26 @@ class Handler(BaseHTTPRequestHandler):
         if not self.body_read:  # what is left of the body must not be taken for the next request
             self.close_connection = True
             extra.append(("Connection", "close"))
-        ollama = urllib.parse.urlsplit(self.path).path.startswith("/api/")
+        ollama = self.path.startswith("/api/")
         self.send(e.status, {"error": str(e)} if ollama else e.body(), extra=extra)
 
     # requests
 
     def origin_ok(self, origin):
         """Also true for our own page. guard() has checked the Host header, unless a key protects the server."""
+        if not origin.isprintable():
+            return False
         allowed = self.server.cors
         scheme, _, address = origin.lower().partition("://")
         own = scheme in ("http", "https") and address == (self.headers.get("Host") or "").lower()
-        return own or origin in allowed or "*" in allowed or host_of(origin) in LOCAL
+        return own or origin in allowed or "*" in allowed
 
     def guard(self):
         s = self.server
-        if s.local and not s.api_key and host_of(self.headers.get("Host") or "") not in LOCAL:
+        host = self.headers.get("Host", "")
+        if len(self.headers.get_all("Host", [])) > 1 or len(self.headers.get_all("Origin", [])) > 1:
+            raise ApiError(400, "duplicate Host or Origin header")
+        if not s.api_key and not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", host, re.I):
             raise ApiError(403, "the Host header does not name this machine")
         origin = self.headers.get("Origin")
         if origin and not self.origin_ok(origin):
@@ -1839,19 +1876,31 @@ class Handler(BaseHTTPRequestHandler):
     def authorize(self):
         key = self.server.api_key
         if key:
-            scheme, _, given = (self.headers.get("Authorization") or "").partition(" ")
+            values = self.headers.get_all("Authorization", [])
+            scheme, _, given = (values[0] if len(values) == 1 else "").partition(" ")
             if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip().encode(), key.encode()):
                 raise ApiError(401, "a valid API key is needed: Authorization: Bearer KEY", code="invalid_api_key")
 
+    def check_empty_body(self):
+        if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
+            raise ApiError(400, f"{self.command} requests must have an empty body")
+        self.body_read = True
+
     def route(self, handlers):
-        self.body_read = self.command != "POST" and not self.headers.get("Content-Length") and not self.headers.get("Transfer-Encoding")
-        url = urllib.parse.urlsplit(self.path)
-        path = url.path.rstrip("/") or "/"
+        self.body_read = False
         try:
             self.guard()
-            if path not in PUBLIC:
+            if not self.path.startswith("/"):
+                raise ApiError(400, "expected a request path starting with /")
+            url = urllib.parse.urlsplit(self.path)
+            path = url.path.rstrip("/") or "/"
+            if self.command not in ("GET", "HEAD") or path not in PUBLIC:
                 self.authorize()
+            if self.command != "POST":
+                self.check_empty_body()
             handler = handlers.get(path)
+            if handlers is self.GET and path.startswith("/v1/models/"):
+                handler = Handler.one_model
             if handler is None:
                 known = path in self.GET or path in self.POST
                 raise ApiError(405 if known else 404, f"{self.command} {path} is not available")
@@ -1862,8 +1911,6 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self):
-        if self.path.startswith("/v1/models/"):
-            return self.route({urllib.parse.urlsplit(self.path).path.rstrip("/"): Handler.one_model})
         self.route(self.GET)
 
     do_HEAD = do_GET
@@ -1872,19 +1919,23 @@ class Handler(BaseHTTPRequestHandler):
         self.route(self.POST)
 
     def do_OPTIONS(self):
+        # A browser's CORS preflight carries no credentials and returns no API data.
         self.body_read = False
         try:
             self.guard()
+            self.check_empty_body()
         except ApiError as e:
             return self.fail(e)
         self.headers_for(204, "text/plain", [("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
-                                             ("Access-Control-Allow-Headers", "Authorization, Content-Type"),
-                                             ("Content-Length", "0")])
+                                             ("Access-Control-Allow-Headers", "Authorization, Content-Type")])
         self.end_headers()
 
     def read_body(self):
-        if self.headers.get("Transfer-Encoding"):
+        if "Transfer-Encoding" in self.headers:
             raise ApiError(411, "send a Content-Length; chunked requests are not supported")
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) > 1 or lengths and not re.fullmatch("[0-9]+", lengths[0]):
+            raise ApiError(400, "expected a single decimal Content-Length")
         try:
             size = int(self.headers.get("Content-Length") or "")
         except ValueError:
@@ -1942,7 +1993,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def page(self, _):
         self.send(200, nabi_webui.PAGE, "text/html; charset=utf-8", [
-            ("Content-Security-Policy", nabi_webui.CSP), ("X-Content-Type-Options", "nosniff"),
+            ("Content-Security-Policy", nabi_webui.CSP),
             ("Referrer-Policy", "no-referrer"), ("Cache-Control", "no-cache")])
 
     # POST
@@ -2008,6 +2059,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, str(e), "tools" if body.get("tools") else "response_format", "invalid_schema") from None
         self.extra = [("X-Nabi-Relaxed-Schema", "; ".join(relaxed).encode("ascii", "backslashreplace").decode()
                        .replace("\n", " ").replace("\r", " ")[:2000])] if relaxed else []
+        if job is None:  # Ollama load request, the model is already resident
+            return None
         if isinstance(self.server.scheduler, BatchScheduler):
             job.priority = number(body, "priority", 0, -10, 10, True)
         self.server.scheduler.submit(job)
@@ -2108,16 +2161,19 @@ class Handler(BaseHTTPRequestHandler):
     def ollama_name(self):
         """Ollama's names have a tag, and some clients add ":latest" to those without."""
         name = self.server.backend.model
-        return name if ":" in name else name + ":latest"
+        return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
 
     def ollama_model(self, body):
         """The model name to answer with."""
-        name = body.get("model") or body.get("name")
+        name = body.get("model")
+        if name is None or name == "":
+            name = body.get("name")
         if name is None or name == "":
             return self.ollama_name()
         if not isinstance(name, str):
             raise ApiError(400, "model must be a string", "model")
-        if name.lower() not in (self.server.backend.model.lower(), self.ollama_name().lower()):
+        tagged = self.ollama_name().lower()
+        if name.lower() not in (tagged, tagged.removesuffix(":latest")):
             raise ApiError(404, f"model {name!r} not found; this server has {self.ollama_name()!r}", "model")
         return name
 
@@ -2145,7 +2201,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, {"models": [{"name": name, "model": name, **self.ollama_about()[0]}]})
 
     def ollama_show(self, _):
-        self.ollama_model(self.read_body())
+        body = self.read_body()
+        self.ollama_model(body)
+        if body.get("verbose") is not None and not isinstance(body["verbose"], bool):
+            raise ApiError(400, "verbose must be a boolean", "verbose")
         b, d = self.server.backend, self.server.requests.defaults
         entry, info = self.ollama_about()
         values = [(k, d[k]) for k in ("temperature", "top_p", "top_k")]
@@ -2155,26 +2214,20 @@ class Handler(BaseHTTPRequestHandler):
             "parameters": "\n".join(f"{k:<30} {v}" for k, v in values),
             "template": "{{ .Prompt }}",  # the server applies the model's own chat template
             "details": entry["details"], "model_info": info, "modified_at": entry["modified_at"],
+            **({"thinking": {"values": [False, True], "default": d["thinking"]}} if b.chat_format == "qwen3" else {}),
             "capabilities": ["completion", *(("tools", "thinking") if b.chat_format == "qwen3" else ())]})
 
     def ollama_chat(self, _):
-        body = self.read_body()
-        messages = body.get("messages")
-        if not isinstance(messages, list) and messages is not None:
-            raise ApiError(400, "messages must be a list", "messages")
-        self.ollama_answer(body, self.server.requests.ollama_chat, bool(messages),
+        self.ollama_answer(self.server.requests.ollama_chat,
                            lambda content="", **more: {"message": {"role": "assistant", "content": content, **more}})
 
     def ollama_generate(self, _):
-        body = self.read_body()
-        prompt = body.get("prompt")
-        if not isinstance(prompt, str) and prompt is not None:
-            raise ApiError(400, "prompt must be a string", "prompt")
-        self.ollama_answer(body, self.server.requests.ollama_generate, bool(prompt),
+        self.ollama_answer(self.server.requests.ollama_generate,
                            lambda content="", **more: {"response": content, **more})
 
-    def ollama_answer(self, body, make_job, asked, piece):
+    def ollama_answer(self, make_job, piece):
         """piece(content, thinking=, tool_calls=): the part in which /api/chat and /api/generate differ."""
+        body = self.read_body()
         name, stream = self.ollama_model(body), body.get("stream")
         if stream is None:
             stream = True
@@ -2184,14 +2237,16 @@ class Handler(BaseHTTPRequestHandler):
         def line(part, done=False, **more):
             return {"model": name, "created_at": rfc3339(time.time()), **part, "done": done, **more}
 
-        if not asked:  # how clients load a model ahead of time
-            return self.send(200, line(piece(), True, done_reason="load"),
-                             "application/x-ndjson" if stream else "application/json")
         job = self.submit(make_job, body)
         options = body.get("options") or {}
         ignored = sorted(k for k, v in options.items() if v is not None and k not in (*Requests.OLLAMA_OPTIONS, "num_predict"))
         if ignored:
             self.extra.append(("X-Nabi-Ignored-Options", re.sub(r"[^\w, .-]", "?", ", ".join(ignored), flags=re.A)[:500]))
+        if job is None:
+            loaded = line(piece(), True, done_reason="load")
+            if stream:
+                return self.send(200, json.dumps(loaded) + "\n", "application/x-ndjson", self.extra)
+            return self.send(200, loaded, extra=self.extra)
 
         def last(part, reason):
             ns = lambda a, b: max(int(((b or 0) - (a or 0)) * 1e9), 1)  # clients divide by these
@@ -2253,9 +2308,9 @@ class Server(ThreadingHTTPServer):
     def __init__(self, backend, host="127.0.0.1", port=0, max_queue=16, api_key=None, cors=(), verbose=False,
                  temperature=nr.QWEN3_THINKING["temperature"], top_p=nr.QWEN3_THINKING["top_p"],
                  top_k=nr.QWEN3_THINKING["top_k"], max_tokens=0, thinking=True, ttft_ms=250):
-        self.local = host in LOCAL
-        if not self.local and not api_key:
-            raise ValueError(f"listening on {host} needs an API key")
+        check_listener(host, port, api_key)
+        if host == "localhost":  # bind to loopback independently of host name resolution
+            host = "127.0.0.1"
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         self.backend, self.api_key, self.cors, self.verbose = backend, api_key, set(cors), verbose
         self.gpu = GpuProbe() if backend.kind == "cuda" else None
@@ -2325,9 +2380,13 @@ def open_backend(a):
 def describe(path, h):
     """The model file for /api/tags and /api/show."""
     st = os.stat(path)
-    layer = 2 * h.hidden * h.head_dim * (h.heads + h.kv_heads) + 3 * h.hidden * h.intermediate
+    dims = {k: getattr(h, k) for k in ("hidden", "intermediate", "heads", "kv_heads", "head_dim")}
+    flags = getattr(h, "flags", 0)
+    layer = sum(rows * cols for rows, cols in fmt.projections(dims).values())
+    layer += sum(fmt.norms(dims, not flags & fmt.NO_QK_NORM).values())
+    tables = h.vocab * h.hidden * (1 if flags & fmt.TIED_EMBED else 2)
     return {"size": st.st_size, "modified": st.st_mtime, "quantization": f"{nr.weight_bits(h):g}-bit",
-            "parameters": h.n_layers * layer + 2 * h.vocab * h.hidden,  # without the few of the norms
+            "parameters": h.n_layers * layer + tables + h.hidden,
             "shape": {"block_count": h.n_layers, "embedding_length": h.hidden, "feed_forward_length": h.intermediate,
                       "attention.head_count": h.heads, "attention.head_count_kv": h.kv_heads}}
 
@@ -2348,7 +2407,7 @@ def batched(first, a, engine=lambda: None):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog=__doc__.split("\n\n", 1)[1],
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     what = ap.add_mutually_exclusive_group(required=True)
     what.add_argument("--nabi", help=".nabi model file")
     what.add_argument("--mock", action="store_true", help="a deterministic fake model for tests")
@@ -2382,10 +2441,10 @@ def parse_args(argv=None):
     ap.add_argument("--vram-target-gb", type=float,
                     help="hard limit of --backend cuda, without the CUDA context; 0 is off (default 4.6, or 7.2 for a 3-bit file)")
     ap.add_argument("--threads", type=int, default=0)
-    ap.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1; others need --api-key")
+    ap.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1; network access needs an API key")
     ap.add_argument("--port", type=int, default=8080, help="0 picks a free one")
     ap.add_argument("--api-key", default=os.environ.get("NABI_API_KEY"),
-                    help="ask for this bearer token (better: NABI_API_KEY, which other users cannot see)")
+                    help="ask for this bearer token (prefer NABI_API_KEY to keep the key out of the command line)")
     ap.add_argument("--cors-origin", action="append", default=[], metavar="ORIGIN", help="web origin that may send requests")
     ap.add_argument("--max-queue", type=int, default=16, help="requests that may wait (default 16)")
     ap.add_argument("--batch-scheduler", action="store_true",
@@ -2402,7 +2461,11 @@ def parse_args(argv=None):
     ap.add_argument("--no-think", action="store_true", help="thinking off unless a request asks for it")
     ap.add_argument("--verbose", action="store_true", help="log requests")
     a = ap.parse_args(argv)
-    if a.max_queue < 0 or a.ctx < 0 or a.max_tokens < 0 or a.kv_budget_mb <= 0:
+    if not 0 <= a.temperature <= 2 or not 0 <= a.top_p <= 1 or not 0 <= a.top_k <= 1 << 31:
+        ap.error("expected --temperature in [0, 2], --top-p in [0, 1] and a nonnegative --top-k up to 2^31")
+    if not math.isfinite(a.mock_delay_ms) or a.mock_delay_ms < 0:
+        ap.error("--mock-delay-ms must be finite and nonnegative")
+    if a.max_queue < 0 or a.ctx < 0 or a.max_tokens < 0 or not 0 < a.kv_budget_mb < math.inf:
         ap.error("--max-queue, --ctx and --max-tokens must not be negative, --kv-budget-mb must be positive")
     nr.validate_vault_args(ap, a)
     nr.validate_spec_args(ap, a)
@@ -2417,8 +2480,10 @@ def parse_args(argv=None):
         ap.error("--batch-size and --ttft-ms need --batch-scheduler")
     if not 0 <= (a.vram_target_gb or 0) < 1e9:
         ap.error("--vram-target-gb is out of range")
-    if a.host not in LOCAL and not a.api_key:
-        ap.error(f"--host {a.host} makes the server reachable from the network; set --api-key or NABI_API_KEY")
+    try:
+        check_listener(a.host, a.port, a.api_key)
+    except ValueError as e:
+        ap.error(str(e))
     return a
 
 

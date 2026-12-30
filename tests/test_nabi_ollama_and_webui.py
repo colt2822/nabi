@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import sys
 import tempfile
 import threading
@@ -24,7 +25,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import nabi_serve as sv  # noqa: E402
 import nabi_webui as ui  # noqa: E402
 
-KEY = "test-key"
+KEY = secrets.token_hex(16)
 SCRIPT = {"hi": "<think>\nLet me see.\n</think>\n\nHello there.",
           "weather": '<tool_call>\n{"name": "weather", "arguments": {"city": "Oslo"}}\n</tool_call>',
           "json": '{"a": 1}', "digits": "0123456789"}
@@ -81,6 +82,7 @@ class Http(unittest.TestCase):
     def check_end(self, x, reason="stop"):
         self.assertTrue(x["done"])
         self.assertEqual(x["done_reason"], reason)
+        self.assertEqual(x["load_duration"], 0)  # one resident model
         for k in ("total_duration", "prompt_eval_count", "prompt_eval_duration", "eval_count", "eval_duration"):
             self.assertIs(type(x[k]), int, k)
             self.assertGreater(x[k], 0, k)
@@ -99,6 +101,15 @@ class Ollama(Http):
         self.assertEqual(m["details"]["family"], "qwen3")
         self.assertEqual(self.get("/api/tags")["models"], [m])
 
+    def test_tags_with_registry_and_default_tag(self):
+        name = "models.local:5000/team/nabi"
+        for configured in (name, name + ":latest"):
+            with mock.patch.object(self.server.backend, "model", configured):
+                self.assertEqual(self.get("/api/tags")["models"][0]["name"], name + ":latest")
+                for alias in (name, name + ":latest"):
+                    self.post("/api/show", {"model": alias})
+                self.post("/api/show", {"model": name + ":other"}, status=404)
+
     def test_show(self):
         for body in ({"model": "nabi-mock"}, {"name": "nabi-mock:latest"}, {}):
             m = self.post("/api/show", body)
@@ -107,6 +118,7 @@ class Ollama(Http):
             self.assertEqual(m["details"]["format"], "nabi")
             self.assertEqual(m["model_info"]["qwen3.context_length"], 8192)
             self.assertEqual(m["capabilities"], ["completion", "tools", "thinking"])
+            self.assertEqual(m["thinking"], {"values": [False, True], "default": True})
 
     def test_unknown_model(self):
         for path, body in (("/api/show", {}), ("/api/chat", ask()), ("/api/generate", {"prompt": "hi"})):
@@ -120,6 +132,10 @@ class Ollama(Http):
             f.write(b"12345")
             f.flush()
             about = sv.describe(f.name, header)
+            header.flags = sv.fmt.TIED_EMBED | sv.fmt.NO_QK_NORM
+            tied = sv.describe(f.name, header)
+        self.assertEqual(about["parameters"] - tied["parameters"],
+                         header.vocab * header.hidden + 2 * header.n_layers * header.head_dim)
         with mock.patch.object(self.server.backend, "about", about, create=True):
             [m] = self.get("/api/tags")["models"]
             info = self.post("/api/show", {})["model_info"]
@@ -208,6 +224,14 @@ class Ollama(Http):
         self.assertEqual("".join(x.get("thinking", "") for x in out), "Let me see.")
         self.check_end(out[-1])
 
+    def test_streams_round_trip_multiline_utf8(self):
+        question = "Café\n東京 🐈"
+        for path, body in (("/api/chat", ask(question)), ("/api/generate", {"prompt": question})):
+            out = self.lines(path, body)
+            text = "".join(p["message"]["content"] if "message" in p else p["response"] for p in out)
+            self.assertEqual(text, "Mock reply to: " + question)
+            self.check_end(out[-1])
+
     def test_generate_without_stream(self):
         x = self.post("/api/generate", {"prompt": "hi", "stream": False, "options": {"temperature": 0}})
         self.assertEqual((x["response"], x["thinking"], x["model"]), ("Hello there.", "Let me see.", "nabi-mock:latest"))
@@ -222,10 +246,27 @@ class Ollama(Http):
         self.assertEqual((job.ids, job.max_new), (b.encode_text("hi"), 8191))
 
     def test_empty_requests_load_the_model(self):
-        for stream in (True, False):
-            for path, body in (("/api/chat", {"messages": []}), ("/api/chat", {}), ("/api/generate", {"prompt": ""})):
-                x = self.post(path, {**body, "model": "nabi-mock", "stream": stream, "keep_alive": -1})
+        for path, body in (("/api/chat", {"messages": []}), ("/api/chat", {}), ("/api/generate", {"prompt": ""}),
+                           ("/api/generate", {})):
+            body.update(model="nabi-mock", keep_alive=-1)
+            [streamed] = self.lines(path, body)
+            headers, text = self.call("POST", path, {**body, "stream": False})
+            self.assertEqual(headers["Content-Type"], "application/json")
+            for x in (streamed, json.loads(text)):
                 self.assertEqual((x["done"], x["done_reason"]), (True, "load"))
+
+    def test_bad_field_types_return_ollama_errors(self):
+        for path, body in (("/api/show", {"model": False}), ("/api/show", {"verbose": 1}),
+                           ("/api/chat", ask(options=[])), ("/api/chat", {"options": False}),
+                           ("/api/chat", {"messages": [{"role": []}]}),
+                           ("/api/chat", {"messages": [{"role": "assistant", "tool_calls": 1}]}),
+                           ("/api/chat", {"messages": [{"role": "assistant", "thinking": 1}]}),
+                           ("/api/generate", {"prompt": "x", "system": []}),
+                           ("/api/generate", {"prompt": "x", "raw": 0}),
+                           ("/api/generate", {"images": ["AA=="]}),
+                           ("/api/generate", {"prompt": "x", "logprobs": True})):
+            with self.subTest(path=path, body=body):
+                self.assertIsInstance(self.post(path, body, status=400)["error"], str)
 
     def test_errors_are_ollamas(self):
         for path, body in (("/api/chat", ask(stream="yes")), ("/api/chat", ask(options=[1])), ("/api/chat", {"messages": "hi"}),
@@ -262,6 +303,7 @@ class Ollama(Http):
 class Existing(Http):
     def test_v1(self):
         self.assertEqual(self.get("/v1/models")["data"][0]["id"], "nabi-mock")
+        self.assertEqual(self.get("/v1/models/"), self.get("/v1/models"))
         self.assertEqual(self.get("/v1/models/nabi-mock")["id"], "nabi-mock")
         self.assertEqual(self.get("/health")["status"], "ok")
         x = self.post("/v1/chat/completions", ask())
@@ -288,6 +330,7 @@ class Existing(Http):
         self.assertEqual(m["kv_tokens"]["capacity"], 8192)
         self.assertGreater(m["kv_tokens"]["used"], 0)
         self.assertGreater(m["ttft_seconds"]["last"], 0)
+        self.assertEqual(m["defaults"], {"temperature": 0.6, "thinking": True})
         self.assertNotIn("gpu", m)  # only with the CUDA backend
         self.assertIn("nabi_tokens_per_second", self.call("GET", "/metrics")[1])
 
@@ -313,7 +356,7 @@ class Batched(Http):
 
 
 class Auth(Http):
-    options = {"api_key": KEY}
+    options = {"api_key": KEY, "host": "0.0.0.0"}
     PRIVATE = [("GET", "/api/version", None), ("GET", "/api/tags", None), ("POST", "/api/show", {}),
                ("POST", "/api/chat", ask()), ("POST", "/api/generate", {"prompt": "hi"}),
                ("GET", "/v1/models", None), ("POST", "/v1/chat/completions", ask()), ("GET", "/metrics", None)]
@@ -332,8 +375,29 @@ class Auth(Http):
             self.assertNotIn(KEY, self.call("GET", path)[1])
 
     def test_network_needs_a_key(self):
-        with self.assertRaises(ValueError):
-            sv.Server(sv.MockBackend(), "0.0.0.0")
+        for host in ("0.0.0.0", "::"):
+            for key in (None, "", " ", "a\nb"):
+                with self.subTest(host=host, key=key), self.assertRaises(ValueError):
+                    sv.Server(sv.MockBackend(), host, api_key=key)
+
+    def test_authentication_is_per_request(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.addCleanup(c.close)
+        c.request("GET", "/api/version", headers={"Authorization": f"Bearer {KEY}"})
+        with c.getresponse() as r:
+            self.assertEqual(r.status, 200)
+            r.read()
+        c.request("GET", "/api/tags/?format=json")
+        with c.getresponse() as r:
+            self.assertEqual(r.status, 401)
+            self.assertIsInstance(json.loads(r.read())["error"], str)
+        self.call("HEAD", "/api/version", status=401)
+
+    def test_preflight_has_no_model_data(self):
+        headers, text = self.call("OPTIONS", "/api/chat", status=204,
+                                  Origin=f"http://127.0.0.1:{self.server.server_port}")
+        self.assertEqual(text, "")
+        self.assertIn("Authorization", headers["Access-Control-Allow-Headers"])
 
     def test_page_on_another_address(self):
         """A browser sends Origin with the page's own POSTs."""
@@ -377,6 +441,9 @@ class Page(Http):
             self.call("GET", path, status=403, Host="evil.example")
             self.call("GET", path, status=403, Host="evil.example", Origin="http://evil.example")
         self.call("POST", "/api/chat", ask(), status=403, Origin="http://evil.example")
+        self.call("POST", "/api/chat", ask(), status=403, Origin="http://localhost:1234")
+        with mock.patch.object(self.server, "cors", {"http://localhost:1234"}):
+            self.call("POST", "/api/chat", ask(), Origin="http://localhost:1234")
 
 
 class Gpu(unittest.TestCase):

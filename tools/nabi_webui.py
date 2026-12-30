@@ -1,7 +1,7 @@
 """The chat page of tools/nabi_serve.py, served at / and /ui.
 
 One self-contained document: no other files, no external hosts, so it works without a network. It uses
-/v1/chat/completions, /v1/models and /metrics?format=json of the server it came from. Model output only
+/v1/chat/completions and /metrics?format=json of the server it came from. Model output only
 ever becomes text nodes, and the Content-Security-Policy allows just the one script and style below.
 An API key is kept in sessionStorage, that is until the tab is closed.
 """
@@ -99,11 +99,21 @@ function el(tag, className, text) {
 let key = "";
 try { key = sessionStorage.getItem("nabi-key") || ""; } catch (e) { /* storage is off: keep it in memory */ }
 
+function setKey(value) {
+  key = value;
+  try {
+    if (key) sessionStorage.setItem("nabi-key", key);
+    else sessionStorage.removeItem("nabi-key");
+  } catch (e) { /* as above */ }
+}
+
 function headers(more) {
   return key ? { ...more, Authorization: "Bearer " + key } : { ...more };
 }
 
 function askForKey() {
+  setKey("");
+  state("down", "needs the API key");
   if (!$("keyrow").hidden) return;
   $("keyrow").hidden = false;
   $("key").focus();
@@ -111,8 +121,7 @@ function askForKey() {
 
 $("keyrow").addEventListener("submit", event => {
   event.preventDefault();
-  key = $("key").value.trim();
-  try { sessionStorage.setItem("nabi-key", key); } catch (e) { /* as above */ }
+  setKey($("key").value.trim());
   $("key").value = "";
   $("keyrow").hidden = true;
   poll();
@@ -130,8 +139,8 @@ async function copy(text, button) {
     area.value = text;
     document.body.append(area);
     area.select();
-    ok = document.execCommand("copy");
-    area.remove();
+    try { ok = document.execCommand("copy"); } catch (e) { /* clipboard unavailable */ }
+    finally { area.remove(); }
   }
   button.textContent = ok ? "Copied" : "Failed";
   setTimeout(() => { button.textContent = "Copy"; }, 1200);
@@ -148,15 +157,15 @@ function codeBlock(text) {
 
 /* Fenced code, `code` and **bold**. Everything else stays as the model wrote it. */
 function render(target, text) {
-  const parts = [];
+  const parts = document.createDocumentFragment();
   let plain = [], code = null;
   const flush = () => {
     const s = plain.join("\n");
     plain = [];
     for (const piece of s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/)) {
-      if (/^`[^`]+`$/.test(piece)) parts.push(el("code", "", piece.slice(1, -1)));
-      else if (/^\*\*[^*]+\*\*$/.test(piece)) parts.push(el("strong", "", piece.slice(2, -2)));
-      else if (piece) parts.push(document.createTextNode(piece));
+      if (/^`[^`]+`$/.test(piece)) parts.append(el("code", "", piece.slice(1, -1)));
+      else if (/^\*\*[^*]+\*\*$/.test(piece)) parts.append(el("strong", "", piece.slice(2, -2)));
+      else if (piece) parts.append(document.createTextNode(piece));
     }
   };
   for (const line of text.split("\n")) {
@@ -164,13 +173,13 @@ function render(target, text) {
       flush();
       code = [];
     } else if (code !== null && /^\s*```\s*$/.test(line)) {
-      parts.push(codeBlock(code.join("\n")));
+      parts.append(codeBlock(code.join("\n")));
       code = null;
     } else (code === null ? plain : code).push(line);
   }
-  if (code !== null) parts.push(codeBlock(code.join("\n")));
+  if (code !== null) parts.append(codeBlock(code.join("\n")));
   flush();
-  target.replaceChildren(...parts);
+  target.replaceChildren(parts);
 }
 
 /* ---- telemetry ---- */
@@ -180,6 +189,7 @@ const seconds = s => s === null || s === undefined ? "–" : s < 1 ? Math.round(
 const count = n => n.toLocaleString("en-US");
 const bytes = n => n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : Math.round(n / 1e6) + " MB";
 let timer = 0, model = "";
+let temperatureChanged = false, thinkingChanged = false;
 
 function state(className, text) {
   $("dot").className = className;
@@ -216,6 +226,11 @@ function telemetry(m) {
   if (m.model !== model) {
     model = m.model;
     show("model", model);
+    $("temperature").value = m.defaults.temperature;
+    show("temperature-value", $("temperature").value);
+    $("thinking").disabled = m.defaults.thinking === null;
+    $("thinking").checked = Boolean(m.defaults.thinking);
+    temperatureChanged = thinkingChanged = false;
     connect();
   }
 }
@@ -226,7 +241,6 @@ async function poll() {
     if (!document.hidden) {
       const r = await fetch("/metrics?format=json", { headers: headers(), signal: AbortSignal.timeout(10000) });
       if (r.status === 401) {
-        state("down", "needs the API key");
         askForKey();
         return;  // goes on when there is a new key
       }
@@ -308,8 +322,9 @@ async function send(question) {
   try {
     const r = await fetch("/v1/chat/completions", {
       method: "POST", signal: controller.signal, headers: headers({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ model, messages: mine, stream: true, temperature: Number($("temperature").value),
-                             chat_template_kwargs: { enable_thinking: $("thinking").checked } }),
+      body: JSON.stringify({ model, messages: mine, stream: true,
+                             temperature: temperatureChanged ? Number($("temperature").value) : undefined,
+                             enable_thinking: thinkingChanged ? $("thinking").checked : undefined }),
     });
     if (!r.ok) {
       if (r.status === 401) askForKey();
@@ -380,7 +395,11 @@ $("clear").addEventListener("click", () => {
   $("empty").hidden = false;
   $("input").focus();
 });
-$("temperature").addEventListener("input", () => show("temperature-value", Number($("temperature").value).toFixed(1)));
+$("temperature").addEventListener("input", () => {
+  temperatureChanged = true;
+  show("temperature-value", $("temperature").value);
+});
+$("thinking").addEventListener("change", () => { thinkingChanged = true; });
 
 /* ---- connect your tools ---- */
 
@@ -434,15 +453,15 @@ BODY = r"""
 </header>
 <form id="keyrow" hidden>
   <label for="key">This server needs its API key</label>
-  <input id="key" type="password" autocomplete="off" required>
+  <input id="key" type="password" autocomplete="off" pattern="[!-~]+" required>
   <button class="primary">Use key</button>
 </form>
 <main>
   <section id="chat" aria-label="Chat">
-    <div id="log"><div id="empty">Ask something. Everything stays on the machine that runs this server.</div></div>
+    <div id="log"><div id="empty">Ask something. This chat uses the model on this server.</div></div>
     <form id="form">
       <div id="settings">
-        <label>Temperature <input id="temperature" type="range" min="0" max="2" step="0.1" value="0.6"><output id="temperature-value">0.6</output></label>
+        <label>Temperature <input id="temperature" type="range" min="0" max="2" step="0.01" value="0.6"><output id="temperature-value">0.6</output></label>
         <label><input id="thinking" type="checkbox" checked> Thinking</label>
         <button type="button" id="clear">Clear chat</button>
       </div>

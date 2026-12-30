@@ -4,8 +4,8 @@
     nabi doctor                      what this machine can run, and how to fix what is missing
     nabi pull qwen3-14b              download and verify a model
     nabi run qwen3-14b               chat; add a prompt for one answer
-    nabi serve qwen3-14b             HTTP server for OpenAI clients
-    nabi bench qwen3-14b             speed, power and file check in about 30 seconds
+    nabi serve qwen3-14b             Web UI, OpenAI and Ollama APIs
+    nabi bench qwen3-14b             speed, power and file check
     nabi list, nabi rm qwen3-14b     downloaded models
 
 No model yet? `nabi run --mock` shows how it works. Models are kept in ~/.nabi/models; NABI_HOME replaces ~/.nabi.
@@ -16,12 +16,15 @@ import argparse
 import collections
 import http.client
 import json
+import math
 import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -31,8 +34,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 CLI_BIN, CUDA_LIB = ROOT / "build" / "nabi", ROOT / "build" / "libnabi_cuda.so"
-LOCAL = ("127.0.0.1", "localhost", "::1")  # as in nabi_serve.py
 ALIAS = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")  # one path component that cannot be "..", hidden or an option
+INCOMPLETE = ".pull-incomplete"
 
 # size_gb: the file. device_gb: GPU memory with the default KV cache. sha256: the file on Hugging Face on 2026-12-30.
 # repo None: there is no public file yet, so the model can be listed but not pulled.
@@ -88,7 +91,8 @@ def nvidia_smi(fields):
 
 def to_float(text):
     try:
-        return float(text)
+        value = float(text)
+        return value if math.isfinite(value) else None
     except (TypeError, ValueError):  # "[N/A]", "[Not Supported]"
         return None
 
@@ -167,6 +171,7 @@ def doctor_report():
     cpu, gpus = detect_cpu(), detect_gpus()
     gpu = best_gpu(gpus)
     cc = shutil.which(os.environ.get("CC", "cc"))
+    project = shlex.quote(str(ROOT))
     cache = Path(os.environ.get("NABI_RUN_CACHE") or Path.home() / ".cache" / "nabi_run")
     engine = bool(cc) or any(cache.glob("libnabi_run-*.so"))
     build = {"nabi": CLI_BIN.exists(), "libnabi_cuda": CUDA_LIB.exists(), "compiler": bool(cc)}
@@ -179,17 +184,17 @@ def doctor_report():
         fix("There is no C compiler, and the engine is compiled on first use.",
             "sudo apt install build-essential zlib1g-dev libssl-dev")
     if not build["nabi"]:
-        fix("The command-line engine build/nabi is not built.", f"cd {ROOT} && make -j2 nabi")
+        fix("The command-line engine build/nabi is not built.", f"cd {project} && make -j2 nabi")
     usable = bool(gpu) and cap_number(gpu["compute_cap"]) >= 61
     if gpu and not usable:
         fix(f"{gpu['name']} is older than Pascal (compute capability {gpu['compute_cap']}); the GPU engine needs 6.1.",
             "Run on the CPU, which nabi does by itself, or use a GTX 10-series card or newer.")
     elif gpu and not build["libnabi_cuda"]:
         fix(f"{gpu['name']} is not used: the GPU engine build/libnabi_cuda.so is not built.",
-            f"Install a CUDA 12 toolkit and libssl-dev, then: cd {ROOT} && {cuda_build_command(gpu['compute_cap'])}")
+            f"Install a CUDA 12 toolkit and libssl-dev, then: cd {project} && {cuda_build_command(gpu['compute_cap'])}")
     elif gpu and gpu["compute_cap"] not in DEFAULT_CUDA:
         fix(f"The default GPU build has no code for {gpu['name']} (compute capability {gpu['compute_cap']}).",
-            f"Unless you built for it already: cd {ROOT} && {cuda_build_command(gpu['compute_cap'])}")
+            f"Unless you built for it already: cd {project} && {cuda_build_command(gpu['compute_cap'])}")
     if not gpus and os.environ.get("CUDA_VISIBLE_DEVICES") is None and any(Path("/dev").glob("nvidia[0-9]*")):
         fix("There is an NVIDIA GPU, but nvidia-smi does not work.", "Install or repair the NVIDIA driver, then reboot.")
     models = []
@@ -289,13 +294,13 @@ def explain_error(stderr_text, gpu_info=None):
 # ---- model store ----------------------------------------------------------------------------------------
 
 def models_dir():
-    return Path(os.environ.get("NABI_HOME") or Path.home() / ".nabi") / "models"
+    return Path(os.environ.get("NABI_HOME") or Path.home() / ".nabi").expanduser().absolute() / "models"
 
 
 def check_alias(alias):
     """The alias, if it is a plain name. Everything that builds a path in the store goes through here."""
     if not isinstance(alias, str) or len(alias) > 64 or not ALIAS.fullmatch(alias):
-        raise UxError(f"{alias!r} is not a model name.", "Use a name from `nabi list`: lowercase letters, digits, dots and dashes.")
+        raise UxError(f"{alias!r} is not a model name.", "Use a name from `nabi list`: lowercase letters and digits separated by . _ or -.")
     return alias
 
 
@@ -313,13 +318,16 @@ def nabi_file(folder):
 
 def resolve_model(what):
     """(name, path of the .nabi file) of an alias, a file or a folder."""
-    if "/" in what or what.endswith(".nabi") or what in (".", ".."):
-        path = Path(what).expanduser()
-        found = nabi_file(path) if path.is_dir() else path if path.is_file() else None
+    if "/" in what or what.endswith(".nabi") or what in (".", "..") or (
+            what and Path(what).is_dir() and not (models_dir() / what).is_dir()):
+        path = Path(what).expanduser().absolute()
+        found = nabi_file(path) if path.is_dir() else path if path.suffix == ".nabi" and path.is_file() else None
         if not found:
             raise UxError(f"There is no .nabi file at {what}.", "Check the path, or give a model name from `nabi list`.")
         return found.stem, found
     folder = model_path(what)
+    if (folder / INCOMPLETE).exists():
+        raise UxError(f"The download of {what} is incomplete.", f"Run `nabi pull {what}` to finish verification.")
     found = nabi_file(folder)
     if found:
         return what, found
@@ -338,7 +346,7 @@ def unpublished(alias):
 
 def installed():
     try:
-        return sorted(p for p in models_dir().iterdir() if p.is_dir() and ALIAS.fullmatch(p.name))
+        return sorted(p for p in models_dir().iterdir() if p.is_dir() and len(p.name) <= 64 and ALIAS.fullmatch(p.name))
     except OSError:
         return []
 
@@ -349,7 +357,8 @@ def cmd_list(a):
         print(f"{'NAME':20} {'SIZE':>10}  STATUS")
     for d in folders:
         files = [p for p in d.glob("*.nabi") if p.is_file()]
-        status = "incomplete, run nabi pull again" if not files else \
+        status = "incomplete, run nabi pull again" if not files or (d / INCOMPLETE).exists() else \
+                 "multiple .nabi files, specify a path" if len(files) > 1 else \
                  "ready" if (d / "tokenizer.json").is_file() else "tokenizer.json is missing"
         print(f"{d.name:20} {sum(p.stat().st_size for p in files) / 1e9:>7.2f} GB  {status}")
     if not folders:
@@ -364,12 +373,25 @@ def cmd_list(a):
 
 def cmd_rm(a):
     target = model_path(a.alias)
-    if target.is_symlink():
-        target.unlink()  # the link only, not what it points to
-    elif target.is_dir():
-        shutil.rmtree(target)
-    else:
-        raise UxError(f"{a.alias} is not downloaded.", "`nabi list` shows what is.")
+    # Keep the store open throughout deletion. A link at the alias is itself removable.
+    try:
+        store = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            mode = os.stat(a.alias, dir_fd=store, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                os.unlink(a.alias, dir_fd=store)
+            elif not stat.S_ISDIR(mode):
+                raise UxError(f"{a.alias} is not a model directory.", "Check the contents of the model store.")
+            elif sys.version_info >= (3, 11):
+                shutil.rmtree(a.alias, dir_fd=store)
+            else:  # Python 3.10 on Linux lacks rmtree(dir_fd=...)
+                shutil.rmtree(Path(f"/proc/self/fd/{store}") / a.alias)
+        finally:
+            os.close(store)
+    except FileNotFoundError:
+        raise UxError(f"{a.alias} is not downloaded.", "`nabi list` shows what is.") from None
+    except NotADirectoryError:
+        raise UxError("The model store must be a real directory.", "Check NABI_HOME and its models directory.") from None
     print(f"removed {a.alias}")
     return 0
 
@@ -401,35 +423,50 @@ def cmd_pull(a):
     m = MODELS[a.alias]
     if not m["repo"]:
         raise unpublished(a.alias)
+    verify = ["--expect-sha256", m["sha256"], "--verify"]
     if a.dry_run:
         print(f"{a.alias}: {m['name']}, {m['size']}, to {folder}")
         for cmd in pull_commands(a.alias, folder):
-            print("  " + " ".join(f"'{x}'" if "*" in x else x for x in cmd))
-        print(f"  python3 tools/nabi_inspect.py --verify {folder}/*.nabi\nDry run: nothing was downloaded.")
+            print("  " + shlex.join(cmd))
+        check = shlex.join(["python3", str(TOOLS / "nabi_inspect.py"), *verify])
+        print(f"  {check} {shlex.quote(str(folder))}/*.nabi\nDry run: nothing was downloaded.")
         return 0
     tool = downloader()
     if not tool:
         raise UxError("The Hugging Face downloader is not installed.",
                       f"pipx install huggingface_hub (or pip install -U huggingface_hub), then: nabi pull {a.alias}")
+    if folder.parent.is_symlink() or folder.is_symlink():
+        raise UxError("Cannot download through a model directory symlink.", "Set NABI_HOME to the desired storage location.")
     folder.mkdir(parents=True, exist_ok=True)
-    have = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
+    have = 0
+    for p in folder.rglob("*"):
+        if p.is_symlink():
+            raise UxError(f"The download directory contains a symlink at {p}.", "Use a clean model directory.")
+        if p.is_file():
+            have += p.stat().st_size
     free = shutil.disk_usage(folder).free
     if free + have < m["size_gb"] * 1e9 + 2e8:
         raise UxError(f"{folder} has {free / 1e9:.1f} GB free, and {a.alias} needs {m['size']}.",
                       "Free some disk space, or set NABI_HOME to a folder on a bigger disk.")
     print(f"Downloading {a.alias} ({m['size']}) to {folder}", flush=True)
+    # Keep interrupted downloads resumable, but never advertise an unchecked file as ready.
+    marker = folder / INCOMPLETE
+    marker.touch()
+    env = os.environ.copy()
+    env.pop("NABI_API_KEY", None)
     for cmd in pull_commands(a.alias, folder, tool):
-        if subprocess.run(cmd).returncode:
+        if subprocess.run(cmd, env=env).returncode:
             raise UxError(f"The download of {cmd[len(tool)]} failed.",
                           f"Check the network connection and run `nabi pull {a.alias}` again; it continues where it stopped.")
     path = nabi_file(folder)
     if not path or not (folder / "tokenizer.json").is_file():
         raise UxError("The download finished, but files are missing.", f"nabi rm {a.alias}, then nabi pull {a.alias}")
     print("Verifying...", flush=True)
-    r = subprocess.run([sys.executable, "-B", str(TOOLS / "nabi_inspect.py"), "--verify", str(path)], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-B", str(TOOLS / "nabi_inspect.py"), *verify, str(path)], capture_output=True, text=True)
     if r.returncode:
         say((r.stdout + r.stderr).strip()[-2000:])
-        raise UxError(f"{path.name} is damaged.", f"nabi rm {a.alias}, then nabi pull {a.alias}")
+        raise UxError(f"{path.name} is damaged or differs from the published file.", f"nabi rm {a.alias}, then nabi pull {a.alias}")
+    marker.unlink()
     print(f"{a.alias} is ready. Next: nabi run {a.alias}")
     return 0
 
@@ -481,10 +518,14 @@ def child_env(tune=None, api_key=None):
 
 def build_serve_args(path=None, tune=None, name=None, host="127.0.0.1", port=8080, mock=False, no_think=False, extra=()):
     """Arguments of tools/nabi_serve.py."""
+    for option in extra:
+        if option.partition("=")[0] in ("--host", "--port", "--api-key", "--nabi", "--mock"):
+            raise UxError(f"{option.partition('=')[0]} is managed by the launcher.", "Set server options before -- in `nabi serve`.")
     args = ["--mock"] if mock else ["--nabi", str(path), *tune_args(tune)]
     if any(x.split("=")[0] in ("--hot-tokens", "--draft-model") for x in extra) and "--spec" in args:
         args.remove("--spec")  # cannot be combined
-    args += ["--model-name", name] if name else []
+    if name:
+        args.append(f"--model-name={name}")
     return [*args, "--host", host, "--port", str(port), *["--no-think"] * no_think, *extra]
 
 
@@ -571,7 +612,9 @@ def chat(server, key, messages, max_tokens, on_text):
         answer, first, reason, usage = [], None, None, {}
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
+            if line == "data: [DONE]":
+                break
+            if not line.startswith("data: "):
                 continue
             event = json.loads(line[6:])
             if "error" in event:
@@ -583,9 +626,14 @@ def chat(server, key, messages, max_tokens, on_text):
                     text = c["delta"].get(field)
                     if text:
                         first = first or time.monotonic()
-                        answer += [text] if kind == "content" else []
+                        if kind == "content":
+                            answer.append(text)
                         on_text(kind, text)
-        tokens, seconds = usage.get("completion_tokens", 0), time.monotonic() - (first or time.monotonic())
+        else:
+            raise RuntimeError("the server ended the reply before [DONE]")
+        if reason is None:
+            raise RuntimeError("the server ended the reply without a finish reason")
+        tokens, seconds = usage.get("completion_tokens", 0), time.monotonic() - first if first else 0
         return "".join(answer), dict(tokens=tokens, reason=reason, tok_s=(tokens - 1) / seconds if tokens > 1 and seconds else None)
     except (OSError, http.client.HTTPException) as e:
         if server.proc.poll() is not None:
@@ -714,19 +762,21 @@ def serve_urls(host, port):
 
 
 def cmd_serve(a):
+    from nabi_serve import check_listener
+
     key = a.api_key or os.environ.get("NABI_API_KEY")
-    if a.host not in LOCAL and not key:
-        raise UxError(f"With --host {a.host} other machines can reach the server, so it needs an API key.",
-                      "Set one first: export NABI_API_KEY=$(openssl rand -hex 16)")
+    try:
+        check_listener(a.host, a.port, key)
+    except ValueError as e:
+        fix = "Set a key with: export NABI_API_KEY=$(openssl rand -hex 16)" if "API key" in str(e) else "Check `nabi serve --help`."
+        raise UxError(e, fix) from None
     name, path, tune = prepare(a)
     say(f"starting {name}...")
     args = build_serve_args(path, tune, name, a.host, a.port, a.mock, a.no_think, a.extra)
     with ServerProcess(args, child_env(tune, key), tune and tune["gpu"], echo=True) as server:
         print(f"{name} is running" + (" (mock replies, no model)" if a.mock else f" on the {'GPU' if tune['backend'] == 'cuda' else 'CPU'}"))
-        probes = {"Web UI": "/", "OpenAI": "/v1/models", "Ollama": "/api/tags"}
         for label, url in serve_urls(a.host, server.port).items():
-            ok = reachable(server.port, probes[label], a.host, key)
-            print(f"  {label:7} {url}" + ("" if ok else "   (not available in this version of nabi_serve.py)"))
+            print(f"  {label:7} {url}")
         print(("Clients need the API key. " if key else "") + "Ctrl-C stops the server.", flush=True)
         try:
             code = server.proc.wait()
@@ -775,7 +825,10 @@ BENCH_PROMPT = "Explain step by step how a refrigerator moves heat from a cold p
 def bench_mock():
     key, question, start = secrets.token_hex(16), "nabi bench", time.monotonic()
     with ServerProcess(build_serve_args(name="nabi-mock", port=0, mock=True), child_env(None, key)) as server:
-        answer, info = chat(server, key, [{"role": "user", "content": question}], 256, lambda *_: None)
+        try:
+            answer, info = chat(server, key, [{"role": "user", "content": question}], 256, lambda *_: None)
+        except RuntimeError as e:
+            raise UxError(e, "Check the server with `nabi serve --mock`.") from None
     ok = answer.strip() == f"Mock reply to: {question}"
     return dict(mock=True, model="nabi-mock", backend="mock", new_tokens=info["tokens"], prefill_tok_s=None,
                 decode_tok_s=info["tok_s"], gpu=None, seconds=time.monotonic() - start,
@@ -785,7 +838,8 @@ def bench_mock():
 def bench_model(a):
     what = a.model
     if not what:
-        ready = [d.name for d in installed() if any(d.glob("*.nabi"))]
+        ready = [d.name for d in installed() if not (d / INCOMPLETE).exists() and (d / "tokenizer.json").is_file()
+                 and sum(p.is_file() for p in d.glob("*.nabi")) == 1]
         if len(ready) != 1:
             raise UxError("No model given.", f"nabi bench {ready[0] if ready else 'qwen3-14b'}, or nabi bench --mock")
         what = ready[0]
@@ -880,9 +934,9 @@ def parse_args(argv):
         p.add_argument("model", nargs="?", metavar="MODEL", help="name, .nabi file or folder")
     run.add_argument("prompt", nargs="?", metavar="PROMPT", help="one question; default: a chat, or the text piped in")
     run.add_argument("--max-tokens", type=positive, default=1024, help="per reply (default %(default)s)")
-    serve.add_argument("--host", default="127.0.0.1", help="default %(default)s; others need an API key")
+    serve.add_argument("--host", default="127.0.0.1", help="default %(default)s; network access needs an API key")
     serve.add_argument("--port", type=int, default=8080, help="default %(default)s; 0 picks a free one")
-    serve.add_argument("--api-key", help="better: set NABI_API_KEY, which other users cannot see")
+    serve.add_argument("--api-key", help="prefer NABI_API_KEY to keep the key out of the command line")
     for p in (run, serve):
         p.add_argument("--mock", action="store_true", help="canned replies, without a model")
         p.add_argument("--no-think", action="store_true", help="answer without reasoning first")
@@ -891,28 +945,37 @@ def parse_args(argv):
         p.add_argument("--vram-target-gb", type=float, help="GPU memory limit (default: what is free, less a reserve)")
         p.add_argument("--no-spec", action="store_true", help="no speculative decoding")
 
-    p = command("bench", cmd_bench, "speed, power and file check in about 30 seconds")
+    p = command("bench", cmd_bench, "speed, power and file check")
     p.add_argument("model", nargs="?", metavar="MODEL", help="name, .nabi file or folder (default: the only one downloaded)")
     p.add_argument("--mock", action="store_true", help="test the server without a model")
     p.add_argument("--json", action="store_true")
     p.add_argument("--backend", choices=("cpu", "cuda"))
     p.add_argument("--max-tokens", type=positive, help="default 512 on a GPU, 32 on a CPU")
-    a = ap.parse_args(argv)
+    if argv and argv[0] == "run":
+        # Only the leaf parser supports intermixing flags between MODEL and PROMPT.
+        a = run.parse_intermixed_args(argv[1:])
+        a.command = "run"
+    else:
+        a = ap.parse_args(argv)
+    if a.command in ("run", "serve") and a.vram_target_gb is not None and not 0 <= a.vram_target_gb < 1e9:
+        ap.error("--vram-target-gb is out of range")
     if extra and a.command not in ("run", "serve"):
         ap.error("only run and serve take options after --")
     a.extra = extra
     return a
 
 
-def interrupt(*_):
-    raise KeyboardInterrupt
-
-
 def main(argv=None):
     a = parse_args(sys.argv[1:] if argv is None else list(argv))
+
+    def terminate(signum, _frame):
+        # The REPL handles Ctrl-C locally. TERM and HUP must leave the REPL and
+        # unwind the ServerProcess context so that its child exits as well.
+        raise SystemExit(0 if a.command == "serve" else 128 + signum)
+
     if threading.current_thread() is threading.main_thread():
-        for s in (signal.SIGTERM, signal.SIGHUP):  # so that the server child is always stopped
-            signal.signal(s, interrupt)
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, terminate)
     try:
         return a.function(a)
     except UxError as e:

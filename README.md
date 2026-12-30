@@ -6,7 +6,7 @@
 </p>
 
 NaBi runs Qwen3-14B and Qwen3-32B with 3.25-bit weights, in C11 and CUDA. The 14B fits an 8 GB card and the 32B a 24 GB one.
-You get a command-line program without Python, and an OpenAI-compatible server that needs only Python's standard library.
+The native command-line program runs without Python. The server includes a chat page, an OpenAI-compatible API and an Ollama-compatible API subset. It needs only Python's standard library.
 
 | | Qwen3-14B | Qwen3-32B |
 |---|---:|---:|
@@ -35,7 +35,7 @@ The RTX 3060 Ti ran at 59.7 tok/s during power measurements. The other decode sp
 
 ## Quickstart
 
-You need Linux on x86-64 with AVX2, a C compiler, make, zlib and Python 3.10 or newer. For a GPU, also a CUDA 12 toolkit and OpenSSL.
+You need Linux on x86-64 with AVX2, FMA and F16C, a C compiler, make, zlib and Python 3.10 or newer. For a GPU, also a CUDA 12 toolkit and OpenSSL.
 
 One-line installer (clones, builds CPU or CUDA, and prints the quickstart):
 
@@ -49,6 +49,35 @@ Or build from source:
 sudo apt install build-essential zlib1g-dev libssl-dev
 git clone https://github.com/colt2822/nabi && cd nabi
 ```
+
+### Using `bin/nabi`
+
+Try the chat page without weights or a GPU. From the repository root, run `./bin/nabi serve --mock` and open
+[http://127.0.0.1:8080/](http://127.0.0.1:8080/). Press Ctrl-C to stop. Mock replies are canned.
+
+For inference, build with `make -j2 nabi` (CPU) or `make -j2 nabi-cuda` (NVIDIA GPU). Install
+`huggingface_hub` for downloads with `pip install -U huggingface_hub`.
+
+| Command | What it does |
+|---|---|
+| `./bin/nabi doctor --json` | Check CPU, RAM, GPU, build status and model fit. Omit `--json` for setup advice. |
+| `./bin/nabi pull qwen3-14b` | Download weights and tokenizer, check the model file and compare its SHA-256 with the pinned value. Add `--dry-run` to preview. |
+| `./bin/nabi list` | Show installed models, incomplete downloads and available aliases. |
+| `./bin/nabi run qwen3-14b` | Chat in the terminal. Append a quoted prompt for one reply, or pipe text to stdin. |
+| `./bin/nabi serve qwen3-14b` | Start the Web UI and both APIs on one port. Set `--port` to change it. |
+| `./bin/nabi bench qwen3-14b --json` | Measure greedy prefill and decode, sample GPU power when available, and report file checks. |
+| `./bin/nabi rm qwen3-14b` | Delete that alias and its files from the local store. |
+
+The published aliases are `qwen3-14b` and `qwen3-32b`. Models live under `~/.nabi/models` or
+`$NABI_HOME/models`. The `run`, `serve` and `bench` commands also accept a local `.nabi` path or a directory
+containing one model. Keep `tokenizer.json` beside it. Use `./bin/nabi bench --mock --json` to check the
+server's reply without measuring model performance.
+
+`run` and `serve` select CUDA when the GPU engine is built and the model fits, otherwise CPU. They default
+to a q8 KV cache and speculative decoding. Use `--backend cpu`, `--backend cuda` or `--no-spec` to override.
+Pass additional server settings after `--`, as in `./bin/nabi serve qwen3-14b -- --kv-budget-mb 960`.
+
+## Manual setup
 
 ### 1. Build
 
@@ -151,7 +180,59 @@ console.log(reply.choices[0].message.content);
 - **Thinking** is on by default and arrives as `reasoning_content`. Turn it off with `--no-think`, or per request with `"reasoning_effort": "none"`.
 - **Sampling** defaults to Qwen3's thinking settings: temperature 0.6, top-p 0.95, top-k 20. `min_p` is not supported and must be 0.
 - **Tools and JSON Schema** (`tools`, `response_format`) are enforced by a grammar while decoding.
-- **Network access:** the server listens on this machine only. Any other `--host` needs an API key, in `NABI_API_KEY` or `--api-key`.
+- **Network access** defaults to loopback. A bind outside `127.0.0.1`, `localhost` or `::1` requires
+  `NABI_API_KEY` or `--api-key`. When set, send `Authorization: Bearer <key>` for `/v1/*`, `/api/*` and
+  `/metrics`, even on loopback. The static page and `/health` stay public. Use HTTPS at a reverse proxy
+  for remote access. Allow additional browser origins explicitly, for example with
+  `./bin/nabi serve qwen3-14b -- --cors-origin http://localhost:3000`.
+
+## Built-in Web UI
+
+Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) or `/ui` while the server runs. The page streams
+chat, separates thinking from answers, and shows speed, time to first token, KV cache use and memory.
+**Connect Your Tools** gives client settings for this server. If prompted, enter the API key. The page
+keeps it in the tab's session storage and keeps the conversation in memory.
+
+## Ollama API compatibility
+
+Use the server root as the Ollama base URL. `GET /api/version`, `GET /api/tags` and `POST /api/show`
+describe the server and its one loaded model. `POST /api/chat` and `POST /api/generate` stream
+[newline-delimited JSON](https://docs.ollama.com/api/streaming) by default. A successful stream ends with
+`"done": true`. Use `"stream": false` for a single JSON response.
+
+With `./bin/nabi serve --mock` running, try both forms.
+
+```bash
+curl -fsS http://127.0.0.1:8080/api/tags
+curl -fsSN http://127.0.0.1:8080/api/chat -H 'Content-Type: application/json' \
+  -d '{"model":"nabi-mock","messages":[{"role":"user","content":"Hello"}]}'
+curl -fsS http://127.0.0.1:8080/api/generate -H 'Content-Type: application/json' \
+  -d '{"model":"nabi-mock","prompt":"Hello","stream":false}'
+```
+
+Use the name from `/api/tags` for a real model. Generation accepts `options` such as `temperature`,
+`num_predict` and `stop`. Unsupported options such as `num_ctx` appear in `X-Nabi-Ignored-Options`.
+The model stays loaded regardless of `keep_alive`. Use the CLI for downloads and removal. The `digest` in
+`/api/tags` identifies model metadata. Use `bench` or `nabi_inspect.py` for the file's SHA-256.
+
+## Docker
+
+Compose publishes `127.0.0.1:8080` and shares the host model store. The server binds to all interfaces
+inside the container, so set a bearer key first. Keep the same key in the shell for subsequent commands.
+
+```bash
+mkdir -p "${NABI_HOME:-$HOME/.nabi}"
+export NABI_UID="$(id -u)" NABI_GID="$(id -g)"
+export NABI_API_KEY="$(openssl rand -hex 16)"
+docker compose build nabi
+docker compose run --rm nabi pull qwen3-14b
+docker compose up nabi
+```
+
+For NVIDIA, install the NVIDIA Container Toolkit and run `docker compose up --build nabi-gpu` in place
+of the last command. Both services use the same port. Run `export NABI_MODEL=qwen3-32b` after pulling that
+alias to serve it. To try the CPU image without weights, run `docker run --rm nabi:cpu run --mock "Hello"`
+after the build.
 
 ## Options worth knowing
 
@@ -207,7 +288,8 @@ make cuda-test    # GPU kernels against the C reference, no model needed
 |---|---|
 | `src/`, `include/` | CPU engine, CUDA engine, tokenizer, KV cache, command-line program |
 | `tools/nabi_run.py` | Run one prompt |
-| `tools/nabi_serve.py` | OpenAI-compatible server |
+| `bin/nabi`, `tools/nabi_ux.py` | Model management, chat, serving and benchmarks |
+| `tools/nabi_serve.py`, `tools/nabi_webui.py` | OpenAI and Ollama endpoints, built-in chat page |
 | `tools/nabi_inspect.py` | Check a file, or plan memory for a model |
 | `tools/nabi_gain.py` | Print local VRAM, speed, and RunPod downgrade savings (zero telemetry) |
 | `docs/NABI_V3_SPEC.md` | The file format |

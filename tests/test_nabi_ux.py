@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -154,11 +155,42 @@ class Store(Case):
         self.assertFalse((self.models / "link").is_symlink())
         self.assertTrue((outside / "file").exists())
 
+    def test_rm_keeps_nested_link_targets_and_refuses_a_linked_store(self):
+        outside = self.home / "keep"
+        outside.mkdir()
+        keep = outside / "file"
+        keep.touch()
+        (self.add() / "data").symlink_to(outside)
+        self.nabi("rm", "qwen3-14b")
+        self.assertTrue(keep.exists())
+        self.models.rmdir()
+        self.models.symlink_to(self.home)
+        self.nabi("rm", "keep", status=1)
+        self.assertTrue(keep.exists())
+
     def test_pull_dry_run(self):
         out = self.nabi("pull", "qwen3-14b", "--dry-run")[0]
         for text in ("colt2822/Qwen3-14B-NABI-3.25bit", "Qwen/Qwen3-14B tokenizer.json", "--verify", str(self.models / "qwen3-14b")):
             self.assertIn(text, out)
         self.assertEqual(list(self.models.iterdir()), [])
+
+    def test_pull_commands_quote_the_store(self):
+        folder = self.home / "a user's files & models"
+        with mock.patch.dict(os.environ, NABI_HOME=str(folder)):
+            out = self.nabi("pull", "qwen3-14b", "--dry-run")[0]
+        model = folder / "models" / "qwen3-14b"
+        lines = out.splitlines()
+        self.assertEqual([shlex.split(line) for line in lines[1:3]], ux.pull_commands("qwen3-14b", model))
+        self.assertEqual(shlex.split(lines[3])[-1], str(model / "*.nabi"))
+        self.assertFalse(folder.exists())
+
+    def test_pull_refuses_a_linked_directory(self):
+        outside = self.home / "keep"
+        outside.mkdir()
+        (self.models / "qwen3-14b").symlink_to(outside)
+        ran, (status, _, err) = self.pull()
+        self.assertEqual((status, ran, list(outside.iterdir())), (1, [], []))
+        self.assertIn("symlink", err)
 
     def test_pull_refuses(self):
         for alias, text in (("qwen3-30b-a3b", "no public download"), ("qwen4-35b-a3b", "no public download"),
@@ -183,6 +215,7 @@ class Store(Case):
     def test_pull(self):
         ran, (status, out, _) = self.pull()
         self.assertEqual((status, len(ran)), (0, 3))
+        self.assertEqual(ran[2][-4:-2], ["--expect-sha256", ux.MODELS["qwen3-14b"]["sha256"]])
         self.assertEqual(ran[2][-2:], ["--verify", str(self.models / "qwen3-14b" / "m.nabi")])
         self.assertIn("ready", out)
 
@@ -190,6 +223,11 @@ class Store(Case):
         _, (status, _, err) = self.pull(verify=1)
         self.assertEqual(status, 1)
         self.assertIn("damaged", err)
+        self.assertIn("incomplete", self.nabi("list")[0])
+        with self.assertRaisesRegex(ux.UxError, "incomplete"):
+            ux.resolve_model("qwen3-14b")
+        self.assertEqual(self.pull()[1][0], 0)
+        self.assertIn("ready", self.nabi("list")[0])
 
     def test_pull_without_a_downloader(self):
         with mock.patch.object(ux, "downloader", return_value=None):
@@ -204,6 +242,22 @@ class Store(Case):
         for what, text in (("qwen3-32b", "nabi pull"), ("nothing", "no model called"), ("./no.nabi", "no .nabi file")):
             with self.assertRaisesRegex(ux.UxError, text):
                 ux.resolve_model(what)
+
+    def test_local_folder_and_ambiguous_store(self):
+        d = self.add("local")
+        with mock.patch.dict(os.environ, NABI_HOME=str(self.home / "other")):
+            previous = Path.cwd()
+            try:
+                os.chdir(d.parent)
+                self.assertEqual(ux.resolve_model("local")[1], d / "m.nabi")
+            finally:
+                os.chdir(previous)
+        (d / "second.nabi").touch()
+        self.assertIn("multiple .nabi files", self.nabi("list")[0])
+        with self.assertRaisesRegex(ux.UxError, "2 .nabi files"):
+            ux.resolve_model("local")
+        with self.assertRaisesRegex(ux.UxError, "no .nabi file"):
+            ux.resolve_model(str(d / "tokenizer.json"))
 
 
 class Tune(Case):
@@ -236,10 +290,20 @@ class Tune(Case):
 
 
 class Run(Case):
+    def test_incomplete_reply_is_an_error(self):
+        response = mock.MagicMock(status=200)
+        response.__iter__.return_value = [b'data: {"choices":[{"delta":{"content":"short"}}]}\n']
+        with mock.patch.object(ux.http.client, "HTTPConnection") as conn:
+            conn.return_value.getresponse.return_value = response
+            with self.assertRaisesRegex(RuntimeError, "ended the reply"):
+                ux.chat(mock.Mock(port=1), "key", [], 128, lambda *_: None)
+            conn.return_value.close.assert_called_once()
+
     def test_mock(self):
         out, err = self.nabi("run", "qwen3-14b", "Hello there", "--mock")
         self.assertEqual(out, "Mock reply to: Hello there\n")
         self.assertIn("mock mode", err)
+        self.assertEqual(self.nabi("run", "qwen3-14b", "--mock", "--no-think", "Hello there")[0], out)
         self.assertEqual(self.nabi("run", "--mock", "Hello there")[0], out)
         self.assertEqual(self.nabi("run", "--mock", stdin="Hello there\n")[0], out)
         self.assertEqual(self.nabi("run", "--mock")[0], "Mock reply to: Hello\n")
@@ -299,6 +363,13 @@ class Serve(Case):
 
     def test_the_network_needs_a_key(self):
         self.assertIn("NABI_API_KEY", self.nabi("serve", "--mock", "--host", "0.0.0.0", status=1)[1])
+        self.assertIn("API key", self.nabi("serve", "--mock", "--host", "::", "--api-key", " ", status=1)[1])
+        self.assertIn("--port", self.nabi("serve", "--mock", "--port", "65536", status=1)[1])
+
+    def test_launch_settings_cannot_be_overridden_after_separator(self):
+        for args in (["--host", "localhost"], ["--port=1"], ["--api-key=example"], ["--nabi", "other.nabi"]):
+            with self.subTest(args=args), self.assertRaisesRegex(ux.UxError, "managed by the launcher"):
+                ux.build_serve_args(mock=True, extra=args)
 
     def test_mock_server_until_sigterm(self):
         p = subprocess.Popen([str(NABI), "serve", "--mock", "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

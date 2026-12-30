@@ -1,5 +1,6 @@
-# mkdir -p ~/.nabi                                  so that it belongs to you and not to root
+# mkdir -p "${NABI_HOME:-$HOME/.nabi}"             create the bind mount as your user
 # export NABI_API_KEY=$(openssl rand -hex 16)       clients send it as the bearer token
+# docker compose build nabi
 # docker compose run --rm nabi pull qwen3-14b
 # docker compose up nabi                            CPU
 # docker compose up nabi-gpu                        NVIDIA GPU, needs the NVIDIA Container Toolkit
@@ -9,10 +10,16 @@
 x-nabi: &nabi
   user: "${NABI_UID:-1000}:${NABI_GID:-1000}"
   init: true
+  security_opt:
+    - no-new-privileges:true
   environment:
     NABI_API_KEY: "${NABI_API_KEY:?set NABI_API_KEY first}"
   volumes:
-    - "${HOME}/.nabi:/data/.nabi"
+    - type: bind
+      source: "${NABI_HOME:-${HOME}/.nabi}"
+      target: /data/.nabi
+      bind:
+        create_host_path: false
   ports:
     - "127.0.0.1:8080:8080" # this machine only; "8080:8080" opens it to the network
   command: ["serve", "${NABI_MODEL:-qwen3-14b}", "--host", "0.0.0.0", "--port", "8080"]
@@ -35,6 +42,7 @@ services:
     <<: *nabi
     profiles: ["gpu"]
     image: nabi:cuda
+    command: ["serve", "${NABI_MODEL:-qwen3-14b}", "--backend", "cuda", "--host", "0.0.0.0", "--port", "8080"]
     build:
       context: .
       target: cuda
