@@ -1,0 +1,47 @@
+# mkdir -p ~/.nabi                                  so that it belongs to you and not to root
+# export NABI_API_KEY=$(openssl rand -hex 16)       clients send it as the bearer token
+# docker compose run --rm nabi pull qwen3-14b
+# docker compose up nabi                            CPU
+# docker compose up nabi-gpu                        NVIDIA GPU, needs the NVIDIA Container Toolkit
+#
+# NABI_MODEL chooses another model. If your user id is not 1000: export NABI_UID=$(id -u) NABI_GID=$(id -g)
+
+x-nabi: &nabi
+  user: "${NABI_UID:-1000}:${NABI_GID:-1000}"
+  init: true
+  environment:
+    NABI_API_KEY: "${NABI_API_KEY:?set NABI_API_KEY first}"
+  volumes:
+    - "${HOME}/.nabi:/data/.nabi"
+  ports:
+    - "127.0.0.1:8080:8080" # this machine only; "8080:8080" opens it to the network
+  command: ["serve", "${NABI_MODEL:-qwen3-14b}", "--host", "0.0.0.0", "--port", "8080"]
+  healthcheck:
+    test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=4)"]
+    interval: 30s
+    timeout: 5s
+    start_period: 5m
+
+services:
+  nabi:
+    <<: *nabi
+    profiles: ["cpu"]
+    image: nabi:cpu
+    build:
+      context: .
+      target: cpu
+
+  nabi-gpu:
+    <<: *nabi
+    profiles: ["gpu"]
+    image: nabi:cuda
+    build:
+      context: .
+      target: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
