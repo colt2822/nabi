@@ -24,6 +24,15 @@ You get a command-line program without Python, and an OpenAI-compatible server t
 
 See [About the numbers](#about-the-numbers) for what they do and do not show.
 
+## Measured GPU power and efficiency
+
+| GPU | Decode speed | Average power | Efficiency |
+| --- | ---: | ---: | ---: |
+| RTX 3060 Ti | 59.7 tok/s | 167.9–183.2 W | 0.33–0.36 tok/s/W |
+| Tesla P40 | — | 129 W | 0.12 tok/s/W |
+
+The RTX 3060 Ti ran at 59.7 tok/s during power measurements. The other decode speeds above come from separate benchmarks. No decode speed was reported for the P40 power measurement.
+
 ## Quickstart
 
 You need Linux on x86-64 with AVX2, a C compiler, make, zlib and Python 3.10 or newer. For a GPU, also a CUDA 12 toolkit and OpenSSL.
