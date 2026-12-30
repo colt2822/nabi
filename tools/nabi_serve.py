@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible HTTP server for NABI models. Standard library only.
+"""OpenAI- and Ollama-compatible HTTP server for NABI models, with a chat page. Standard library only.
 
     /usr/bin/python3 tools/nabi_serve.py --nabi model.nabi --tokenizer DIR
     /usr/bin/python3 tools/nabi_serve.py --nabi model.nabi --backend cuda     # the whole model on a GPU
@@ -7,6 +7,8 @@
 
     POST /v1/chat/completions   GET /v1/models   GET /health
     POST /v1/completions        GET /metrics     (Prometheus text; ?format=json)
+    POST /api/chat              GET /api/tags    GET /api/version
+    POST /api/generate          POST /api/show   GET / and /ui (the chat page, tools/nabi_webui.py)
 
 One worker thread owns the engine and serves requests in order. Up to --max-queue requests wait;
 further ones get 503 with Retry-After. A client that disconnects stops its request at the next
@@ -39,9 +41,19 @@ verification. Single-slot CPU chat keeps up to four temporary prompt snapshots f
 with FP16, Q8 or Q4 KV. Explicit vault paths and Bitrip-KV disable automatic snapshots.
 --kv-quant q8 and q4, and --kv-vault-save / --kv-vault-load, work on both backends.
 
-The server listens on 127.0.0.1. Any other address needs --api-key. Requests from web pages of
-other origins are refused, and so are Host headers that do not name this machine (DNS rebinding).
-Ollama's own /api/* protocol is not implemented; its clients can use the /v1 endpoints.
+The /api endpoints speak Ollama's protocol: they stream NDJSON unless "stream" is false. A name other
+than the loaded model's is a 404; no name means the loaded model. The options temperature, top_p, top_k,
+min_p (0 only), seed, stop, num_predict, presence_penalty and frequency_penalty work. Others, such as
+num_ctx and repeat_penalty, have no effect and are named in the X-Nabi-Ignored-Options header.
+"think" turns thinking on or off, "format" takes "json" or a JSON Schema. keep_alive is ignored: the
+model stays loaded. Models cannot be pulled, created or deleted. The digest in /api/tags identifies the
+file by name, size and time; it is not a hash of its contents.
+
+The server listens on 127.0.0.1. Any other address needs --api-key (or NABI_API_KEY). With a key, every
+endpoint wants "Authorization: Bearer KEY", all of /v1, /api and /metrics included. Only /health and the
+page at / and /ui are open: the page is static, holds no data and asks for the key itself.
+Requests from web pages of other origins are refused, and without a key so are Host headers that do not
+name this machine (DNS rebinding).
 """
 import argparse
 import codecs
@@ -49,6 +61,7 @@ import collections
 import copy
 import ctypes as C
 import gc
+import hashlib
 import hmac
 import json
 import math
@@ -56,8 +69,10 @@ import os
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -71,8 +86,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nabi_batch_scheduler as nb  # noqa: E402
 import nabi_grammar as ng  # noqa: E402
 import nabi_run as nr  # noqa: E402
+import nabi_webui  # noqa: E402
 
 MAX_BODY = 16 << 20
+OLLAMA_VERSION = "0.3.0-nabi"
 PAGE = nr.PAGE_TOKENS
 THINK, END_THINK, CALL, END_CALL = nr.THINK, nr.END_THINK, "<tool_call>", "</tool_call>"
 ENDS = ("<|im_end|>", "<|endoftext|>")
@@ -1028,6 +1045,7 @@ class Job:
         self.events, self.cancelled, self.arrived = SimpleQueue(), threading.Event(), time.monotonic()
         self.vault_at = None
         self.cached = self.generated = 0
+        self.begun = self.prefilled = self.latest = None  # times: prompt started, prompt decoded, newest token
         self.priority, self.reason, self.error = 0, None, None  # for --batch-scheduler
 
     def usage(self):
@@ -1216,6 +1234,60 @@ class Requests:
                                 len(ids) - 1 or None)
         return job, relaxed
 
+    # Ollama's bodies, translated into those above
+
+    OLLAMA_OPTIONS = ("temperature", "top_p", "top_k", "min_p", "seed", "stop", "presence_penalty", "frequency_penalty")
+
+    def ollama(self, body):
+        """What /api/chat and /api/generate have in common."""
+        options = body.get("options") or {}
+        if not isinstance(options, dict):
+            raise ApiError(400, "options must be an object", "options")
+        out = {k: options[k] for k in self.OLLAMA_OPTIONS if options.get(k) is not None}
+        limit = number(options, "num_predict", 0, -2, 1 << 31, True)
+        if limit > 0:  # otherwise as much as fits, or --max-tokens
+            out["max_tokens"] = limit
+        think = body.get("think")
+        if think is not None:
+            if not isinstance(think, bool) and think not in ("low", "medium", "high", "max"):
+                raise ApiError(400, "think must be a boolean or one of low, medium, high, max", "think")
+            if think and self.backend.chat_format != "qwen3":
+                raise ApiError(400, f"{self.backend.model!r} does not support thinking", "think")
+            out["enable_thinking"] = bool(think)
+        wanted = body.get("format")
+        if wanted == "json":
+            out["response_format"] = {"type": "json_object"}
+        elif isinstance(wanted, dict):
+            out["response_format"] = {"type": "json_schema", "json_schema": {"schema": wanted}}
+        elif wanted not in (None, ""):
+            raise ApiError(400, 'format must be "json" or a JSON Schema object', "format")
+        return out
+
+    def ollama_chat(self, body):
+        messages = body["messages"]
+        for i, m in enumerate(messages):
+            if isinstance(m, dict) and m.get("images"):
+                raise ApiError(400, "images are not supported; this is a text model", f"messages[{i}].images")
+        messages = [{**m, "reasoning_content": m["thinking"]} if isinstance(m, dict) and m.get("thinking") else m for m in messages]
+        return self.chat({**self.ollama(body), "messages": messages, "tools": body.get("tools")})
+
+    def ollama_generate(self, body):
+        for key in ("images", "context", "suffix", "template"):
+            if body.get(key):
+                raise ApiError(400, f"{key} is not supported", key)
+        prompt, system, raw = body["prompt"], body.get("system") or "", body.get("raw") or False
+        if not isinstance(system, str):
+            raise ApiError(400, "system must be a string", "system")
+        if not isinstance(raw, bool):
+            raise ApiError(400, "raw must be a boolean", "raw")
+        out = self.ollama(body)
+        if raw:
+            if system:
+                raise ApiError(400, "system has no effect with raw; put it into the prompt", "system")
+            return self.completion({"max_tokens": self.defaults["max_tokens"] or 1 << 31, **out, "prompt": prompt})
+        messages = [{"role": "system", "content": system}] if system else []
+        return self.chat({**out, "messages": [*messages, {"role": "user", "content": prompt}]})
+
 
 # ---- metrics --------------------------------------------------------------------------------------------------
 
@@ -1223,6 +1295,63 @@ def quantile(values, q):
     """Nearest rank; None without values."""
     v = sorted(values)
     return v[max(0, math.ceil(q * len(v)) - 1)] if v else None
+
+
+class GpuProbe:
+    """What nvidia-smi says about the GPUs this process uses. It runs in the background, at most once a
+    second and only while somebody asks, so that /metrics never waits for it."""
+
+    FIELDS = ("uuid", "name", "utilization.gpu", "memory.used", "memory.total", "power.draw", "temperature.gpu")
+    NAMES = ("utilization_percent", "memory_used_mib", "memory_total_mib", "power_watts", "temperature_c")
+
+    def __init__(self):
+        self.program, self.lock = shutil.which("nvidia-smi"), threading.Lock()
+        self.latest, self.asked, self.busy = [], -math.inf, False
+
+    def query(self, *args):
+        p = subprocess.run([self.program, *args, "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                           timeout=5, check=True, stdin=subprocess.DEVNULL)
+        return [[x.strip() for x in line.split(",")] for line in p.stdout.splitlines() if line.strip()]
+
+    def read(self):
+        gpus = [row for row in self.query("--query-gpu=" + ",".join(self.FIELDS)) if len(row) == len(self.FIELDS)]
+        mine = {row[1] for row in self.query("--query-compute-apps=pid,gpu_uuid") if row[0] == str(os.getpid())}
+        if not mine and len(gpus) > 1:
+            return []  # as in a container, which hides the process ids: do not guess which one it is
+
+        def value(text):
+            try:
+                return float(text)
+            except ValueError:  # [N/A]
+                return None
+        return [{"name": row[1], **dict(zip(self.NAMES, map(value, row[2:])))} for row in gpus if not mine or row[0] in mine]
+
+    def refresh(self):
+        try:
+            latest = self.read()
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            latest = []
+        with self.lock:
+            self.latest, self.busy = latest, False
+
+    def get(self):
+        """The latest reading, empty at first."""
+        if not self.program:
+            return []
+        with self.lock:
+            now = time.monotonic()
+            if not self.busy and now - self.asked >= 1:
+                self.asked, self.busy = now, True
+                threading.Thread(target=self.refresh, name="nabi-gpu-probe", daemon=True).start()
+            return self.latest
+
+
+def kv_tokens(backend, pages):
+    """Positions of the KV cache in use, in whole pages, and how many there are, over all slots."""
+    slots = getattr(backend, "backends", [backend])
+    page = getattr(getattr(slots[0], "engine", None), "PAGE_TOKENS", PAGE)
+    capacity = sum(b.context for b in slots)
+    return {"used": min(pages * page, capacity), "capacity": capacity}
 
 
 class Metrics:
@@ -1246,6 +1375,7 @@ class Metrics:
 
     def snapshot(self, server):
         b, s = server.backend, server.scheduler
+        gpus = server.gpu.get() if server.gpu else []
         (depth, active), batch = s.load(), s.batch()  # may wait for a lock under which requests are counted
         with self.lock:
             stamps, ttft = list(self.stamps), list(self.ttft)
@@ -1258,16 +1388,19 @@ class Metrics:
                 pass
             return {
                 "tokens_per_second": (len(stamps) - 1) / (stamps[-1] - stamps[0]) if len(stamps) > 1 and stamps[-1] > stamps[0] else 0.0,
-                "ttft_seconds": {"p50": quantile(ttft, 0.5), "p95": quantile(ttft, 0.95), "count": self.ttft_count,
+                "ttft_seconds": {"p50": quantile(ttft, 0.5), "p95": quantile(ttft, 0.95),
+                                 "last": ttft[-1] if ttft else None, "count": self.ttft_count,
                                  "sum": self.ttft_sum},
                 "requests": {k: self.requests[k] for k in ("completed", "cancelled", "failed", "rejected")},
                 "tokens": {"prompt": self.prompt, "prompt_cached": self.cached, "generated": self.generated},
                 "queue": {"depth": depth, "limit": s.limit, "active": active},
                 "memory_bytes": {**memory, "process_rss": rss},
                 "kv_pages": {**b.kv, "written": pages, "resident": resident},
+                "kv_tokens": kv_tokens(b, pages),
                 "draft_tokens": dict(getattr(b, "draft", {"proposed": 0, "accepted": 0})),
                 "backend": b.kind, "model": b.model, "uptime_seconds": time.time() - self.started,
                 **({"batch": batch} if batch else {}),
+                **({"gpu": gpus} if gpus else {}),
             }
 
 
@@ -1344,6 +1477,7 @@ class Decoding:
     def prefill(self):
         """False if the job was cancelled."""
         b, m, job = self.backend, self.metrics, self.job
+        job.begun = time.monotonic()
         job.cached = b.begin(job.ids, vault_at=job.vault_at) if job.vault_at is not None else b.begin(job.ids)
         with m.lock:
             m.cached += job.cached
@@ -1368,8 +1502,10 @@ class Decoding:
     def step(self):
         """One more token. Returns the finish reason after the last one, otherwise None."""
         b, m, job, constraint = self.backend, self.metrics, self.job, self.job.constraint
+        if job.prefilled is None:
+            job.prefilled = time.monotonic()
         token = b.sample(job.params, constraint)
-        now = time.monotonic()
+        now = job.latest = time.monotonic()
         job.generated += 1
         if job.generated == 1:
             m.first_token(now - job.arrived)
@@ -1628,6 +1764,7 @@ class Disconnected(Exception):
 
 
 LOCAL = {"localhost", "127.0.0.1", "::1"}
+PUBLIC = {"/", "/ui", "/health"}  # no API key needed
 
 
 def host_of(value):
@@ -1636,6 +1773,10 @@ def host_of(value):
         return urllib.parse.urlsplit(value if "//" in value else "//" + value).hostname
     except ValueError:
         return None
+
+
+def rfc3339(seconds):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{int(seconds % 1 * 1e6):06d}Z"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1675,13 +1816,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self.body_read:  # what is left of the body must not be taken for the next request
             self.close_connection = True
             extra.append(("Connection", "close"))
-        self.send(e.status, e.body(), extra=extra)
+        ollama = urllib.parse.urlsplit(self.path).path.startswith("/api/")
+        self.send(e.status, {"error": str(e)} if ollama else e.body(), extra=extra)
 
     # requests
 
     def origin_ok(self, origin):
+        """Also true for our own page. guard() has checked the Host header, unless a key protects the server."""
         allowed = self.server.cors
-        return origin in allowed or "*" in allowed or host_of(origin) in LOCAL
+        scheme, _, address = origin.lower().partition("://")
+        own = scheme in ("http", "https") and address == (self.headers.get("Host") or "").lower()
+        return own or origin in allowed or "*" in allowed or host_of(origin) in LOCAL
 
     def guard(self):
         s = self.server
@@ -1704,7 +1849,7 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         try:
             self.guard()
-            if path != "/health":
+            if path not in PUBLIC:
                 self.authorize()
             handler = handlers.get(path)
             if handler is None:
@@ -1795,6 +1940,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send(200, prometheus(m), "text/plain; version=0.0.4; charset=utf-8")
 
+    def page(self, _):
+        self.send(200, nabi_webui.PAGE, "text/html; charset=utf-8", [
+            ("Content-Security-Policy", nabi_webui.CSP), ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"), ("Cache-Control", "no-cache")])
+
     # POST
 
     def gone(self):
@@ -1846,6 +1996,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "stream_options requires stream=true and an object", "stream_options")
             if not isinstance(options.get("include_usage", False), bool):
                 raise ApiError(400, "include_usage must be a boolean", "stream_options.include_usage")
+        job = self.submit(make_job, body)
+        base = {"id": prefix + secrets.token_hex(12), "object": kind, "created": int(time.time()),
+                "model": self.server.backend.model}
+        (self.stream if body.get("stream") else self.collect)(job, body, base)
+
+    def submit(self, make_job, body):
         try:
             job, relaxed = make_job(body)
         except ng.GrammarError as e:
@@ -1855,9 +2011,25 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(self.server.scheduler, BatchScheduler):
             job.priority = number(body, "priority", 0, -10, 10, True)
         self.server.scheduler.submit(job)
-        base = {"id": prefix + secrets.token_hex(12), "object": kind, "created": int(time.time()),
-                "model": self.server.backend.model}
-        (self.stream if body.get("stream") else self.collect)(job, body, base)
+        return job
+
+    def start_stream(self, kind):
+        self.chunked = self.request_version != "HTTP/1.0"
+        self.close_connection |= not self.chunked
+        self.headers_for(200, kind, [
+            *self.extra, ("Cache-Control", "no-cache, no-transform"), ("X-Accel-Buffering", "no"),
+            ("Transfer-Encoding", "chunked") if self.chunked else ("Connection", "close")])
+        self.end_headers()
+
+    def write_part(self, text):
+        data = text.encode("utf-8", "replace")
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if self.chunked else data)
+        self.wfile.flush()
+
+    def end_stream(self):
+        if self.chunked:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
 
     @staticmethod
     def tool_call(name, arguments):
@@ -1889,22 +2061,16 @@ class Handler(BaseHTTPRequestHandler):
         if chat:
             base["object"] = "chat.completion.chunk"
         with_usage = (body.get("stream_options") or {}).get("include_usage", False)
-        chunked, started, calls = self.request_version != "HTTP/1.0", False, 0
+        started, calls = False, 0
 
         def write(text):
             nonlocal started
             if not started:
                 started = True
-                self.close_connection |= not chunked
-                self.headers_for(200, "text/event-stream; charset=utf-8", [
-                    *self.extra, ("Cache-Control", "no-cache, no-transform"), ("X-Accel-Buffering", "no"),
-                    ("Transfer-Encoding", "chunked") if chunked else ("Connection", "close")])
-                self.end_headers()
+                self.start_stream("text/event-stream; charset=utf-8")
                 if chat:
                     delta({"role": "assistant", "content": ""})
-            data = text.encode("utf-8", "replace")
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if chunked else data)
-            self.wfile.flush()
+            self.write_part(text)
 
         def data(obj):
             write(f"data: {obj if isinstance(obj, str) else json.dumps(obj)}\n\n")
@@ -1935,12 +2101,148 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 delta({"reasoning_content" if e[0] == "reasoning" else "content": e[1]})
         data("[DONE]")
-        if chunked:
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
+        self.end_stream()
 
-    GET = {"/health": health, "/metrics": show_metrics, "/v1/models": models}
-    POST = {"/v1/chat/completions": chat, "/v1/completions": completion}
+    # Ollama's protocol
+
+    def ollama_name(self):
+        """Ollama's names have a tag, and some clients add ":latest" to those without."""
+        name = self.server.backend.model
+        return name if ":" in name else name + ":latest"
+
+    def ollama_model(self, body):
+        """The model name to answer with."""
+        name = body.get("model") or body.get("name")
+        if name is None or name == "":
+            return self.ollama_name()
+        if not isinstance(name, str):
+            raise ApiError(400, "model must be a string", "model")
+        if name.lower() not in (self.server.backend.model.lower(), self.ollama_name().lower()):
+            raise ApiError(404, f"model {name!r} not found; this server has {self.ollama_name()!r}", "model")
+        return name
+
+    def ollama_about(self):
+        """(fields of the /api/tags entry, model_info of /api/show)"""
+        b, started = self.server.backend, self.server.metrics.started
+        about = getattr(b, "about", {})
+        family = {"qwen3": "qwen3", "llama3": "llama", "mistral": "llama"}.get(b.chat_format, "nabi")
+        size, modified, count = about.get("size", 0), about.get("modified", started), about.get("parameters", 0)
+        entry = {"modified_at": rfc3339(modified), "size": size,
+                 "digest": hashlib.sha256(f"{b.model}\0{size}\0{modified}".encode("utf-8", "replace")).hexdigest(),
+                 "details": {"parent_model": "", "format": "nabi", "family": family, "families": [family],
+                             "parameter_size": f"{count / 1e9:.1f}B" if count >= 1e9 else f"{count / 1e6:.1f}M" if count else "",
+                             "quantization_level": about.get("quantization", "")}}
+        info = {"general.architecture": family, "general.basename": b.model, "general.parameter_count": count,
+                f"{family}.context_length": b.context, f"{family}.vocab_size": len(b.tokens),
+                **{f"{family}.{k}": v for k, v in about.get("shape", {}).items()}}
+        return entry, info
+
+    def ollama_version(self, _):
+        self.send(200, {"version": OLLAMA_VERSION})
+
+    def ollama_tags(self, _):
+        name = self.ollama_name()
+        self.send(200, {"models": [{"name": name, "model": name, **self.ollama_about()[0]}]})
+
+    def ollama_show(self, _):
+        self.ollama_model(self.read_body())
+        b, d = self.server.backend, self.server.requests.defaults
+        entry, info = self.ollama_about()
+        values = [(k, d[k]) for k in ("temperature", "top_p", "top_k")]
+        values += [("num_ctx", b.context), ("num_predict", d["max_tokens"] or -1)]
+        self.send(200, {
+            "modelfile": f"# Served by nabi_serve.py\nFROM {b.model}\n" + "".join(f"PARAMETER {k} {v}\n" for k, v in values),
+            "parameters": "\n".join(f"{k:<30} {v}" for k, v in values),
+            "template": "{{ .Prompt }}",  # the server applies the model's own chat template
+            "details": entry["details"], "model_info": info, "modified_at": entry["modified_at"],
+            "capabilities": ["completion", *(("tools", "thinking") if b.chat_format == "qwen3" else ())]})
+
+    def ollama_chat(self, _):
+        body = self.read_body()
+        messages = body.get("messages")
+        if not isinstance(messages, list) and messages is not None:
+            raise ApiError(400, "messages must be a list", "messages")
+        self.ollama_answer(body, self.server.requests.ollama_chat, bool(messages),
+                           lambda content="", **more: {"message": {"role": "assistant", "content": content, **more}})
+
+    def ollama_generate(self, _):
+        body = self.read_body()
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) and prompt is not None:
+            raise ApiError(400, "prompt must be a string", "prompt")
+        self.ollama_answer(body, self.server.requests.ollama_generate, bool(prompt),
+                           lambda content="", **more: {"response": content, **more})
+
+    def ollama_answer(self, body, make_job, asked, piece):
+        """piece(content, thinking=, tool_calls=): the part in which /api/chat and /api/generate differ."""
+        name, stream = self.ollama_model(body), body.get("stream")
+        if stream is None:
+            stream = True
+        if not isinstance(stream, bool):
+            raise ApiError(400, "stream must be a boolean", "stream")
+
+        def line(part, done=False, **more):
+            return {"model": name, "created_at": rfc3339(time.time()), **part, "done": done, **more}
+
+        if not asked:  # how clients load a model ahead of time
+            return self.send(200, line(piece(), True, done_reason="load"),
+                             "application/x-ndjson" if stream else "application/json")
+        job = self.submit(make_job, body)
+        options = body.get("options") or {}
+        ignored = sorted(k for k, v in options.items() if v is not None and k not in (*Requests.OLLAMA_OPTIONS, "num_predict"))
+        if ignored:
+            self.extra.append(("X-Nabi-Ignored-Options", re.sub(r"[^\w, .-]", "?", ", ".join(ignored), flags=re.A)[:500]))
+
+        def last(part, reason):
+            ns = lambda a, b: max(int(((b or 0) - (a or 0)) * 1e9), 1)  # clients divide by these
+            return line(part, True, done_reason="stop" if reason == "tool_calls" else reason,
+                        total_duration=ns(job.arrived, time.monotonic()), load_duration=0,
+                        prompt_eval_count=len(job.ids), prompt_eval_duration=ns(job.begun, job.prefilled),
+                        eval_count=job.generated, eval_duration=ns(job.prefilled, job.latest))
+
+        def call(e):
+            return {"function": {"name": e[1], "arguments": json.loads(e[2])}}
+
+        if not stream:
+            text, calls = {"content": [], "reasoning": []}, []
+            for e in self.events(job):
+                if e[0] == "error":
+                    raise e[1]
+                if e[0] == "tool":
+                    calls.append(call(e))
+                elif e[0] != "done":
+                    text[e[0]].append(e[1])
+            more = {"thinking": "".join(text["reasoning"])} if text["reasoning"] else {}
+            if calls:
+                more["tool_calls"] = calls
+            return self.send(200, last(piece("".join(text["content"]), **more), e[1]), extra=self.extra)
+
+        started = False
+
+        def write(obj):
+            nonlocal started
+            if not started:
+                started = True
+                self.start_stream("application/x-ndjson")
+            self.write_part(json.dumps(obj) + "\n")
+
+        for e in self.events(job, lambda: write(line(piece()))):  # NDJSON has no comments: an empty piece keeps alive
+            if e[0] == "error":
+                if not started:
+                    raise e[1]
+                write({"error": str(e[1])})
+            elif e[0] == "done":
+                write(last(piece(), e[1]))
+            elif e[0] == "tool":
+                write(line(piece(tool_calls=[call(e)])))
+            else:
+                write(line(piece(thinking=e[1]) if e[0] == "reasoning" else piece(e[1])))
+        self.end_stream()
+
+    GET = {"/": page, "/ui": page, "/health": health, "/metrics": show_metrics, "/v1/models": models,
+           "/api/version": ollama_version, "/api/tags": ollama_tags}
+    POST = {"/v1/chat/completions": chat, "/v1/completions": completion, "/api/show": ollama_show,
+            "/api/chat": ollama_chat, "/api/generate": ollama_generate}
 
 
 class Server(ThreadingHTTPServer):
@@ -1956,6 +2258,7 @@ class Server(ThreadingHTTPServer):
             raise ValueError(f"listening on {host} needs an API key")
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         self.backend, self.api_key, self.cors, self.verbose = backend, api_key, set(cors), verbose
+        self.gpu = GpuProbe() if backend.kind == "cuda" else None
         self.requests = Requests(backend, dict(nr.QWEN3_THINKING, temperature=temperature, top_p=top_p, top_k=top_k,
                                                max_tokens=max_tokens, thinking=thinking))
         super().__init__((host, port), Handler)
@@ -2014,7 +2317,19 @@ def open_backend(a):
         first = CudaBackend(engine(), tok, name, a.spec, a.kv_vault_load, a.kv_vault_save, a.kv_vault_mount, a.kv_vault_offsets)
     else:
         first = NabiBackend(engine(), tok, name, spec=a.spec, vault_load=a.kv_vault_load, vault_save=a.kv_vault_save)
-    return batched(first, a, engine)
+    backend = batched(first, a, engine)
+    backend.about = describe(a.nabi, header)
+    return backend
+
+
+def describe(path, h):
+    """The model file for /api/tags and /api/show."""
+    st = os.stat(path)
+    layer = 2 * h.hidden * h.head_dim * (h.heads + h.kv_heads) + 3 * h.hidden * h.intermediate
+    return {"size": st.st_size, "modified": st.st_mtime, "quantization": f"{nr.weight_bits(h):g}-bit",
+            "parameters": h.n_layers * layer + 2 * h.vocab * h.hidden,  # without the few of the norms
+            "shape": {"block_count": h.n_layers, "embedding_length": h.hidden, "feed_forward_length": h.intermediate,
+                      "attention.head_count": h.heads, "attention.head_count_kv": h.kv_heads}}
 
 
 def batched(first, a, engine=lambda: None):
@@ -2119,6 +2434,8 @@ def main(argv=None):
     host = f"[{a.host}]" if ":" in a.host else a.host
     print(f"{server.backend.model} ({server.backend.kind}) on http://{host}:{server.server_port}/v1, "
           f"context {server.backend.context}" + (f", {a.batch_size} slots" if a.batch_scheduler else ""), file=sys.stderr, flush=True)
+    print(f"chat page on http://{host}:{server.server_port}/, Ollama API on http://{host}:{server.server_port}",
+          file=sys.stderr, flush=True)
     if a.metrics:
         print(f"metrics on http://{host}:{server.server_port}/metrics", file=sys.stderr, flush=True)
     for s in (signal.SIGTERM, signal.SIGINT):
