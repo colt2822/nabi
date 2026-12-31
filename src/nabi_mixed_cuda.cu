@@ -884,6 +884,7 @@ int run_model(const options &o) {
     nabi_file *f = nabi_file_open(o.model, err, sizeof err);
     if (!f) DIE("%s", err);
     const nabi_file_header h = *nabi_file_info(f);
+    if (nabi_file_has_3bit(&h)) DIE("%s holds 3-bit weights already", o.model);
     const bool hadamard = h.flags & NABI_FILE_HADAMARD, from_file = !strcmp(o.wide, "transcode"), none = !strcmp(o.wide, "none");
     const bool by_layer = !strcmp(o.policy, "layers"), by_plan = !by_layer && strcmp(o.policy, "attention");
     const std::string plan = by_plan ? read_plan(o.policy) : "";

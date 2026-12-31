@@ -245,6 +245,7 @@ enum { NORM_IN, NORM_POST, NORM_Q, NORM_K, N_NORM };
 typedef struct {
     const void *p[N_PROJ];
     const float *norm[N_NORM]; /* NORM_Q and NORM_K are NULL without QK norms */
+    nabi3_moe moe;             /* experts != 0: instead of GATE, UP and DOWN, which are NULL */
 } layer;
 
 typedef struct {
@@ -298,6 +299,7 @@ struct nabi_run {
     void *prefill;
     float *bx, *bh, *bn, *bqv, *bkv, *bvv, *bout, *bg, *bu, *bax;
     int8_t *bcodes;
+    void *moe_scratch; /* for nabi3_moe_ffn() with up to pk tokens, or NULL */
     nabi_lut *blut; /* [pk][widest/128] activation tables for a version 1 batch */
 };
 
@@ -347,6 +349,19 @@ static uint64_t place(nabi_run *r, uint8_t *base) {
     return used;
 }
 
+/* Panels of all layers. */
+static uint64_t panel_count(const nabi_run_shape *s) {
+    const uint64_t H = s->hidden, att = (uint64_t)s->heads * s->head_dim, kv = (uint64_t)s->kv_heads * s->head_dim;
+    const uint64_t mlp = s->num_experts ? mul(3 * H * s->moe_intermediate / NABI_WEIGHTS, s->num_experts)
+                                        : 3 * H * s->intermediate / NABI_WEIGHTS;
+    return mul(add(H * (2 * att + 2 * kv) / NABI_WEIGHTS, mlp), s->n_layers);
+}
+
+static uint64_t device_bytes(const nabi_run_memory *m) {
+    return add(add(add(add(m->panels, m->routers), m->norms), add(m->host ? 0 : m->embed, m->head)),
+               add(m->kv, m->scratch));
+}
+
 /* Fills r's dimensions and r->mem from the shape. Returns NULL or what is wrong. A budget
  * below one page is not an error here: kv_frames is 0. */
 static const char *configure(nabi_run *r, const nabi_run_shape *s) {
@@ -357,6 +372,13 @@ static const char *configure(nabi_run *r, const nabi_run_shape *s) {
         s->heads % s->kv_heads || s->head_dim % 2 || s->hidden % NABI_COLS || s->intermediate % NABI_COLS ||
         s->heads * s->head_dim % NABI_COLS || s->kv_heads * s->head_dim % NABI_ROWS)
         return "unsupported dimensions";
+    if (s->num_experts || s->num_experts_per_tok || s->moe_intermediate) {
+        if (!s->num_experts || s->num_experts > NABI_MOE_EXPERTS_MAX || !s->num_experts_per_tok ||
+            s->num_experts_per_tok > NABI_MOE_TOP_K_MAX || s->num_experts_per_tok > s->num_experts ||
+            !s->moe_intermediate || s->moe_intermediate % NABI_COLS ||
+            (uint64_t)s->num_experts_per_tok * s->moe_intermediate != s->intermediate)
+            return "unsupported experts";
+    }
     if (s->kv_dtype != NABI_DTYPE_F16 && s->kv_dtype != NABI_DTYPE_F32 && s->kv_dtype != NABI_DTYPE_Q8_0 &&
         s->kv_dtype != NABI_DTYPE_Q4_0)
         return "unsupported KV dtype";
@@ -385,8 +407,9 @@ static const char *configure(nabi_run *r, const nabi_run_shape *s) {
     if (!r->kv_row) return "unsupported KV dtype";
 
     nabi_run_memory *m = &r->mem;
-    const uint64_t weights = (uint64_t)r->hidden * (2 * r->att + 2 * r->kv + 3 * (uint64_t)r->inter);
-    m->panels = mul(mul(weights / NABI_WEIGHTS, NABI_PANEL_BYTES), s->n_layers);
+    /* Experts exist in 3-bit files only. nabi_run_open() corrects this for the panels of its file. */
+    m->panels = mul(panel_count(s), s->num_experts ? NABI_P3250_BYTES : NABI_PANEL_BYTES);
+    m->routers = mul((uint64_t)s->num_experts * r->hidden * sizeof(uint16_t), s->n_layers);
     m->norms = (s->n_layers * (2 * (uint64_t)r->hidden + (s->no_qk_norm ? 0 : 2 * r->dim)) + r->hidden) * sizeof(float);
     m->embed = embed;
     m->head = head;
@@ -401,7 +424,7 @@ static const char *configure(nabi_run *r, const nabi_run_shape *s) {
     m->kv_tokens = m->kv_frames * PAGE;
     m->scratch = place(r, NULL);
     m->host = r->s.embed_on_host ? embed : 0;
-    m->device = add(add(add(m->panels, m->norms), add(m->host ? 0 : embed, head)), add(m->kv, m->scratch));
+    m->device = device_bytes(m);
     if (add(m->device, m->host) > INT64_MAX || m->kv > PTRDIFF_MAX || m->scratch > PTRDIFF_MAX)
         return "the model or the KV cache is too large";
     return NULL;
@@ -645,10 +668,15 @@ static int block(nabi_run *r, unsigned l, float *x) {
     for (size_t i = 0; i < r->hidden; i++) r->h[i] = x[i] + r->n[i];
 
     rms_norm(r->h, w->norm[NORM_POST], r->hidden, r->eps, r->n);
-    if (project(r, r->n, r->hidden, gu, 2)) return NABI_RUN_ERROR;
-    PARALLEL_FOR(r->threads)
-    for (long i = 0; i < (long)r->inter; i++) r->u[i] *= r->g[i] / (1.0f + expf(-r->g[i]));
-    if (project(r, r->u, r->inter, down, 1)) return NABI_RUN_ERROR;
+    if (w->moe.experts) { /* n is overwritten only after it has been read */
+        if (nabi3_moe_ffn(r->isa, &w->moe, r->n, 1, r->n, r->moe_scratch, NULL, r->threads))
+            return fail(r, "the MoE kernel rejected a layer");
+    } else {
+        if (project(r, r->n, r->hidden, gu, 2)) return NABI_RUN_ERROR;
+        PARALLEL_FOR(r->threads)
+        for (long i = 0; i < (long)r->inter; i++) r->u[i] *= r->g[i] / (1.0f + expf(-r->g[i]));
+        if (project(r, r->u, r->inter, down, 1)) return NABI_RUN_ERROR;
+    }
     for (size_t i = 0; i < r->hidden; i++) x[i] = r->h[i] + r->n[i];
     return NABI_RUN_OK;
 }
@@ -804,11 +832,16 @@ static int run_k(nabi_run *r, const uint32_t *tokens, int k, float *logits, int 
         for (int t = 0; t < k; t++)
             rms_norm(r->bh + (size_t)t * r->hidden, w->norm[NORM_POST], r->hidden, r->eps,
                      r->bn + (size_t)t * r->hidden);
-        if (project_k(r, r->bn, r->hidden, gu, 2, k)) return NABI_RUN_ERROR;
-        PARALLEL_FOR(r->threads)
-        for (long i = 0; i < (long)k * (long)r->inter; i++)
-            r->bu[i] *= r->bg[i] / (1.0f + expf(-r->bg[i]));
-        if (project_k(r, r->bu, r->inter, down, 1, k)) return NABI_RUN_ERROR;
+        if (w->moe.experts) {
+            if (nabi3_moe_ffn(r->isa, &w->moe, r->bn, k, r->bn, r->moe_scratch, NULL, r->threads))
+                return fail(r, "the MoE kernel rejected a layer");
+        } else {
+            if (project_k(r, r->bn, r->hidden, gu, 2, k)) return NABI_RUN_ERROR;
+            PARALLEL_FOR(r->threads)
+            for (long i = 0; i < (long)k * (long)r->inter; i++)
+                r->bu[i] *= r->bg[i] / (1.0f + expf(-r->bg[i]));
+            if (project_k(r, r->bu, r->inter, down, 1, k)) return NABI_RUN_ERROR;
+        }
         for (int t = 0; t < k; t++)
             for (size_t i = 0; i < r->hidden; i++)
                 r->bx[(size_t)t * r->hidden + i] =
@@ -1192,7 +1225,7 @@ int nabi_run_generate_drafted(nabi_run *r, const uint32_t *prompt, size_t n_prom
     nabi_run_spec_stats local = {0};
     if (stats) *stats = local;
     if (layers && (!r->three || r->backend.project || r->hook)) {
-        set_error(r->err, sizeof r->err, "self-speculation requires native CPU v3 without a KV hook");
+        set_error(r->err, sizeof r->err, "self-speculation requires native CPU v3/v4 without a KV hook");
         return NABI_RUN_ERROR;
     }
     int rc = generate_prompt(r, prompt, n_prompt, max_new, s, on_token, user, start);
@@ -1457,8 +1490,23 @@ static int find_layers(nabi_run *r, char *err, size_t len) {
     char name[96];
     const uint32_t panel_dtype = r->three ? (r->scales == 2 ? NABI_DTYPE_P3250 : NABI_DTYPE_P3125)
                                           : NABI_DTYPE_PANELS;
+    const size_t E = r->s.num_experts, M = r->s.moe_intermediate;
     for (unsigned l = 0; l < r->s.n_layers; l++) {
+        nabi3_moe *moe = &r->layers[l].moe;
+        *moe = (nabi3_moe){0};
+        if (E) {
+            *moe = (nabi3_moe){.hidden = H, .inter = M, .experts = r->s.num_experts, .top_k = r->s.num_experts_per_tok,
+                               .scales = r->scales, .hadamard = r->hadamard};
+            snprintf(name, sizeof name, "model.layers.%u.mlp.gate.weight", l);
+            if (!(moe->router = find(r, name, NABI_DTYPE_BF16, E, H, err, len))) return -1;
+            snprintf(name, sizeof name, "model.layers.%u.mlp.experts.gate_up_proj.nabi_panels", l);
+            if (!(moe->gate_up = find(r, name, panel_dtype, E * 2 * M, H, err, len))) return -1;
+            snprintf(name, sizeof name, "model.layers.%u.mlp.experts.down_proj.nabi_panels", l);
+            if (!(moe->down = find(r, name, panel_dtype, E * H, M, err, len))) return -1;
+        }
         for (int i = 0; i < N_PROJ; i++) {
+            r->layers[l].p[i] = NULL;
+            if (E && i >= GATE) continue;
             snprintf(name, sizeof name, "model.layers.%u.%s.nabi_panels", l, proj[i].name);
             r->layers[l].p[i] = find(r, name, panel_dtype, proj[i].rows, proj[i].cols, err, len);
             if (!r->layers[l].p[i]) return -1;
@@ -1518,28 +1566,31 @@ nabi_run *nabi_run_open(const nabi_run_options *o, char *err, size_t len) {
         goto bad;
     }
 
+    const int moe = h->version == NABI_FILE_VERSION_MOE; /* no other version defines the fields */
+    if (moe && o->backend) {
+        set_error(err, len, "weight backends run 2.125-bit panels only, not a mixture of experts");
+        goto bad;
+    }
     const nabi_run_shape shape = {
         h->n_layers, h->hidden, h->intermediate, h->heads, h->kv_heads, h->head_dim, h->vocab,
         r->embed.dtype, tied ? 0 : r->head.dtype, o->kv_dtype ? o->kv_dtype : NABI_DTYPE_F16,
         o->embed_on_host != 0, h->max_positions, o->kv_budget_bytes, o->max_seq,
-        (h->flags & NABI_FILE_NO_QK_NORM) != 0};
+        (h->flags & NABI_FILE_NO_QK_NORM) != 0,
+        moe ? h->num_experts : 0, moe ? h->num_experts_per_tok : 0, moe ? h->moe_intermediate : 0};
     const char *why = configure(r, &shape);
     if (why) {
         set_error(err, len, "%s", why);
         goto bad;
     }
-    r->three = h->version == NABI_FILE_VERSION_3BIT;
+    r->three = nabi_file_has_3bit(h);
     r->scales = r->three ? nabi3_scales_of_bytes((int)h->panel_bytes) : 0;
     if (r->three && !r->scales) {
         set_error(err, len, "version 3 panel size is not 3.125 or 3.25 bits");
         goto bad;
     }
     if (r->three) {
-        const uint64_t weights = (uint64_t)r->hidden * (2 * r->att + 2 * r->kv + 3 * (uint64_t)r->inter);
-        r->mem.panels = mul(mul(weights / NABI_WEIGHTS, h->panel_bytes), h->n_layers);
-        r->mem.device = add(add(add(r->mem.panels, r->mem.norms),
-                                add(r->mem.host ? 0 : r->mem.embed, r->mem.head)),
-                            add(r->mem.kv, r->mem.scratch));
+        r->mem.panels = mul(panel_count(&shape), h->panel_bytes);
+        r->mem.device = device_bytes(&r->mem);
         r->pk = NABI3_KMAX;
     } else {
         r->pk = NABI_RUN_SPEC_K;
@@ -1619,9 +1670,12 @@ nabi_run *nabi_run_open(const nabi_run_options *o, char *err, size_t len) {
         size_t widest = r->inter > r->hidden ? r->inter : r->hidden;
         if (r->att > widest) widest = r->att;
         const size_t groups = widest / NABI_COLS;
+        const nabi3_moe layer = {.hidden = r->hidden, .inter = r->s.moe_intermediate, .experts = r->s.num_experts,
+                                 .top_k = r->s.num_experts_per_tok, .scales = r->scales};
+        const size_t moe_bytes = moe ? nabi3_moe_scratch(&layer, r->pk) : 0;
         const size_t bytes = k * (3 * r->hidden + 2 * r->att + 2 * r->kv + 2 * r->inter + groups) *
                                  sizeof(float) +
-                             k * widest + k * groups * sizeof(nabi_lut) + 64;
+                             k * widest + k * groups * sizeof(nabi_lut) + 64 + moe_bytes;
         uint8_t *p = r->prefill = aligned_alloc(64, (bytes + 63) & ~(size_t)63);
         if (!p) {
             set_error(err, len, "out of memory");
@@ -1645,6 +1699,7 @@ nabi_run *nabi_run_open(const nabi_run_options *o, char *err, size_t len) {
         TAKE(r->bax, k * groups * sizeof(float));
         TAKE(r->bcodes, k * widest);
         TAKE(r->blut, k * groups * sizeof(nabi_lut));
+        if (moe) TAKE(r->moe_scratch, moe_bytes);
 #undef TAKE
     }
     for (size_t i = 0; i < r->dim / 2; i++) {

@@ -11,6 +11,7 @@
  *   ./nabi --nabi model.nabi --chat --prompt "Why is the sky blue?"
  *   ./nabi --model model.nabi --backend cpu --spec --prompt "Hello"
  *   ./nabi --model model.nabi --backend cuda --spec --prompt "Hello"
+ *   ./nabi --model model.nabi --backend cuda --ppl test.txt --max-seq 2048 --json
  *   ./nabi --nabi model.nabi --bench --json --threads 4
  *
  * stdout carries the result only: text or token ids, or one JSON object. Everything else goes
@@ -22,6 +23,7 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "nabi_3bit_cpu.h"
 #include "nabi_cuda_engine.h"
 #include <time.h>
 #ifdef NABI_CLI_TOK
@@ -40,6 +42,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 /* ---- tokenizer interface --------------------------------------------------- */
 
@@ -130,7 +133,7 @@ static void json_rate(const char *key, double value) { /* negative: unknown */
 /* ---- options --------------------------------------------------------------- */
 
 typedef struct {
-    const char *model, *prompt, *tokenizer, *tokenizer_data;
+    const char *model, *prompt, *ppl, *tokenizer, *tokenizer_data;
     uint64_t max_tokens, threads, max_seq, hot_tokens;
     double kv_budget_mb, vram_target_gb;
     int bench, stats, json, cuda, spec, self_spec, kv_quant, chat;
@@ -141,17 +144,20 @@ typedef struct {
 static const char USAGE[] =
     "usage: nabi --nabi FILE --prompt TEXT [options]\n"
     "       nabi --nabi FILE --bench [options]\n"
+    "       nabi --nabi FILE --ppl TEXT_FILE [options]\n"
     "\n"
     "  --model, --nabi FILE   model file, with its embedding inside\n"
-    "  --backend cpu|cuda     CPU by default; v1 and v3 (3.125/3.25 bits) both run on the CPU\n"
+    "  --backend cpu|cuda     v1, v3 and v4 MoE on either backend (default: cpu)\n"
     "  --cuda-lib PATH        override libnabi_cuda.so beside the executable\n"
     "  --kv-quant fp16|q8|q4  KV storage (default fp16); q4 is 3.56x smaller than fp16\n"
     "  --kv-vault-save PATH   save prompt KV before the last token\n"
     "  --kv-vault-load PATH   restore a matching prompt prefix\n"
-    "  --self-spec            draft with the outer half of CPU v3 blocks\n"
+    "  --self-spec            draft with the outer half of CPU v3/v4 blocks\n"
     "  --spec                 prompt lookup with sampled verification (CPU or CUDA)\n"
     "  --prompt TEXT          text with a tokenizer, otherwise IDs such as 1,2,3\n"
     "                         CUDA finds tokenizer.json beside the model for text\n"
+    "  --ppl TEXT_FILE        next-token perplexity with the model's tokenizer; resets KV\n"
+    "                         every --max-seq inputs and scores every token after the first\n"
 #ifdef NABI_CLI_TOK
     "  --chat                 put --prompt in the model's chat format (Qwen3, Llama 3 or Mistral);\n"
     "                         finds tokenizer.json beside the model\n"
@@ -202,7 +208,7 @@ static int parse_real(const char *name, const char *s, double max, double *out) 
 
 /* 0: go on; 1: help was printed; -1: wrong usage */
 static int parse_options(int argc, char **argv, options *o) {
-    enum { MODEL = 1, PROMPT, MAX_TOKENS, BENCH, STATS, JSON, KV_BUDGET, VRAM_TARGET, THREADS, TOKENIZER, TOKENIZER_DATA,
+    enum { MODEL = 1, PROMPT, PPL, MAX_TOKENS, BENCH, STATS, JSON, KV_BUDGET, VRAM_TARGET, THREADS, TOKENIZER, TOKENIZER_DATA,
            TEMPERATURE, TOP_P, TOP_K, SEED, BACKEND, SPEC, SELF_SPEC, CUDA_LIB, KV_QUANT, VAULT_SAVE, VAULT_LOAD, MAX_SEQ, HOT_TOKENS, CHAT, HELP };
     static const struct option LONG[] = {
         {"model", 1, NULL, MODEL}, {"backend", 1, NULL, BACKEND}, {"spec", 0, NULL, SPEC},
@@ -210,7 +216,7 @@ static int parse_options(int argc, char **argv, options *o) {
         {"kv-vault-save", 1, NULL, VAULT_SAVE}, {"kv-vault-load", 1, NULL, VAULT_LOAD},
         {"cuda-lib", 1, NULL, CUDA_LIB}, {"max-seq", 1, NULL, MAX_SEQ}, {"hot-tokens", 1, NULL, HOT_TOKENS},
         {"nabi", 1, NULL, MODEL}, {"prompt", 1, NULL, PROMPT}, {"max-tokens", 1, NULL, MAX_TOKENS},
-        {"bench", 0, NULL, BENCH}, {"stats", 0, NULL, STATS}, {"json", 0, NULL, JSON},
+        {"bench", 0, NULL, BENCH}, {"ppl", 1, NULL, PPL}, {"stats", 0, NULL, STATS}, {"json", 0, NULL, JSON},
         {"kv-budget-mb", 1, NULL, KV_BUDGET}, {"vram-target-gb", 1, NULL, VRAM_TARGET},
         {"threads", 1, NULL, THREADS}, {"tokenizer", 1, NULL, TOKENIZER},
         {"tokenizer-data", 1, NULL, TOKENIZER_DATA}, {"temperature", 1, NULL, TEMPERATURE},
@@ -242,6 +248,7 @@ static int parse_options(int argc, char **argv, options *o) {
         case CUDA_LIB: o->cuda_lib = optarg; break;
         case MODEL: o->model = optarg; break;
         case PROMPT: o->prompt = optarg; break;
+        case PPL: o->ppl = optarg; break;
         case MAX_TOKENS: bad = parse_integer(name, optarg, UINT32_MAX, &o->max_tokens); break;
         case MAX_SEQ: bad = parse_integer(name, optarg, UINT32_MAX, &o->max_seq); break;
         case HOT_TOKENS: bad = parse_integer(name, optarg, NABI_KV_MAX_PAGES * NABI_CUDA_PAGE_TOKENS, &o->hot_tokens); break;
@@ -273,14 +280,16 @@ static int parse_options(int argc, char **argv, options *o) {
     if (!bad && optind < argc) bad = complain("unexpected argument '%s'", argv[optind]);
 
     if (!bad && o->self_spec && (o->cuda || o->spec))
-        bad = complain("--self-spec requires CPU v3 and cannot be combined with --spec");
+        bad = complain("--self-spec requires CPU v3/v4 and cannot be combined with --spec");
     if (o->self_spec) o->spec = 1;
     if (!bad && o->hot_tokens && (!o->cuda || o->spec))
         bad = complain("--hot-tokens requires --backend cuda and cannot be combined with --spec");
     if (!bad && o->hot_tokens && (o->hot_tokens < 64 || o->hot_tokens % NABI_CUDA_PAGE_TOKENS))
         bad = complain("--hot-tokens must be a multiple of %d and at least 64", NABI_CUDA_PAGE_TOKENS);
     if (!bad && !o->model) bad = complain("--nabi is required");
-    if (!bad && !o->prompt && !o->bench) bad = complain("--prompt is required, except with --bench");
+    if (!bad && o->ppl && (o->prompt || o->bench || o->chat || o->spec || o->hot_tokens || o->vault_load || o->vault_save))
+        bad = complain("--ppl cannot be combined with generation, --hot-tokens or KV snapshots");
+    if (!bad && !o->prompt && !o->bench && !o->ppl) bad = complain("--prompt is required, except with --bench or --ppl");
     if (!bad && o->chat && !o->prompt) bad = complain("--chat needs --prompt");
     if (!bad && o->tokenizer_data && !o->tokenizer) bad = complain("--tokenizer-data needs --tokenizer");
 #ifndef _OPENMP
@@ -386,7 +395,7 @@ static int open_json(const options *o, const char *path, nabi_tokenizer *out) {
 static int open_tokenizer(const options *o, void **lib, nabi_tokenizer *tok) {
     if (!o->tokenizer) {
         /* Preserve raw IDs, including when a tokenizer is installed. */
-        if (!o->chat && (!o->cuda || !o->prompt || !o->prompt[strspn(o->prompt, "0123456789, \t\r\n")])) return 0;
+        if (!o->ppl && !o->chat && (!o->cuda || !o->prompt || !o->prompt[strspn(o->prompt, "0123456789, \t\r\n")])) return 0;
         const char *slash = strrchr(o->model, '/');
         size_t dir = slash ? (size_t)(slash + 1 - o->model) : 0;
         char *path = malloc(dir + sizeof "tokenizer.json");
@@ -431,22 +440,23 @@ static int parse_ids(const char *s, uint32_t *ids, size_t *n) {
     }
 }
 
-static int make_prompt(const options *o, const nabi_tokenizer *tok, uint32_t vocab, uint32_t **out, size_t *n) {
-    const size_t len = o->prompt ? strlen(o->prompt) : 0;
-    size_t cap = o->prompt ? len / 2 + 1 : BENCH_PROMPT; /* ids are separated by one byte or more */
+static int make_prompt(const char *text, size_t len, const nabi_tokenizer *tok, uint32_t vocab, uint32_t **out, size_t *n) {
+    size_t cap = text ? len / 2 + 1 : BENCH_PROMPT; /* ids are separated by one byte or more */
+    if (cap > SIZE_MAX / sizeof(uint32_t)) return complain("input too large");
     uint32_t *ids = malloc(cap * sizeof *ids);
     if (!(*out = ids)) return complain("out of memory");
-    if (!o->prompt) {
+    if (!text) {
         for (*n = 0; *n < BENCH_PROMPT; ++*n) ids[*n] = (uint32_t)(*n * 7919 % vocab);
     } else if (!tok->encode) {
-        if (parse_ids(o->prompt, ids, n)) return -1;
+        if (parse_ids(text, ids, n)) return -1;
     } else {
-        long got = tok->encode(tok->ctx, o->prompt, len, ids, cap);
+        long got = tok->encode(tok->ctx, text, len, ids, cap);
         if (got > 0 && (size_t)got > cap) {
             cap = (size_t)got;
+            if (cap > SIZE_MAX / sizeof *ids) return complain("too many tokens");
             if (!(ids = realloc(ids, cap * sizeof *ids))) return complain("out of memory");
             *out = ids;
-            got = tok->encode(tok->ctx, o->prompt, len, ids, cap);
+            got = tok->encode(tok->ctx, text, len, ids, cap);
         }
         if (got < 0 || (size_t)got > cap) return complain("the tokenizer cannot encode the prompt");
         *n = (size_t)got;
@@ -455,6 +465,28 @@ static int make_prompt(const options *o, const nabi_tokenizer *tok, uint32_t voc
     for (size_t i = 0; i < *n; i++)
         if (ids[i] >= vocab) return complain("prompt token %zu is outside the vocabulary of %u", i, vocab);
     return 0;
+}
+
+/* Tokenize once so that neither line breaks nor context boundaries split BPE merges. */
+static int read_corpus(const char *path, const nabi_tokenizer *tok, uint32_t vocab, uint32_t **ids, size_t *n) {
+    if (!tok->encode) return complain("--ppl needs a tokenizer");
+    FILE *f = fopen(path, "rb");
+    if (!f) return complain("cannot open '%s': %s", path, strerror(errno));
+    struct stat st;
+    int rc;
+    if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > SIZE_MAX) {
+        rc = complain("--ppl needs a nonempty regular file");
+    } else {
+        const size_t bytes = (size_t)st.st_size;
+        char *text = malloc(bytes);
+        if (!text) rc = complain("out of memory reading '%s'", path);
+        else if (fread(text, 1, bytes, f) != bytes) rc = complain("cannot read '%s'", path);
+        else rc = make_prompt(text, bytes, tok, vocab, ids, n);
+        free(text);
+    }
+    fclose(f);
+    if (!rc && *n < 2) return complain("--ppl needs at least two tokens");
+    return rc;
 }
 
 /* ---- generation -------------------------------------------------------------- */
@@ -518,11 +550,11 @@ typedef struct {
     nabi_cuda *engine;
     nabi_cuda_spec *history;
     nabi_cuda_spec_stats stats;
-    double bits;
     uint64_t positions, capacity; /* decoded; at most */
 #define API(name) __typeof__(&nabi_cuda_##name) name
     API(create);
     API(destroy);
+    API(reset);
     API(error);
     API(plan_panels);
     API(step);
@@ -549,6 +581,7 @@ static int load_cuda(cuda_api *g, const options *o) {
 } while (0)
     LOAD(create);
     LOAD(destroy);
+    if (o->ppl) LOAD(reset);
     LOAD(error);
     LOAD(plan_panels);
     LOAD(step);
@@ -569,12 +602,13 @@ static int load_cuda(cuda_api *g, const options *o) {
 
 /* Translate the CLI's KV-only cap to the engine's whole-device budget.
  * The engine checks all tensor shapes and dtypes again at upload. */
-static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, uint32_t *vocab) {
+static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, nabi_file_header *header) {
     if (load_cuda(g, o)) return -1;
     char err[512] = "";
     nabi_file *f = nabi_file_open(o->model, err, sizeof err);
     if (!f) return model_error(o->model, err);
     const nabi_file_header *h = nabi_file_info(f);
+    *header = *h;
     const nabi_file_tensor *q = nabi_file_find(f, "model.layers.0.self_attn.q_proj.nabi_panels");
     const nabi_file_tensor *embed = nabi_file_find(f, "model.embed_tokens.weight");
     uint32_t dtype = q ? q->dtype : 0;
@@ -586,6 +620,11 @@ static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, uint32_t
         .max_positions = h->max_positions, .kv_budget_bytes = (uint64_t)llround(o->kv_budget_mb * 1e6),
         .max_seq = o->max_seq, .no_qk_norm = (h->flags & NABI_FILE_NO_QK_NORM) != 0
     };
+    if (h->version == NABI_FILE_VERSION_MOE) {
+        shape.num_experts = h->num_experts;
+        shape.num_experts_per_tok = h->num_experts_per_tok;
+        shape.moe_intermediate = h->moe_intermediate;
+    }
     nabi_file_close(f);
     nabi_cuda_vram v;
     const uint64_t positions = shape.max_positions;
@@ -614,10 +653,8 @@ static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, uint32_t
     g->engine = g->create(&config, err, sizeof err);
     if (!g->engine) return model_error(o->model, err);
     g->capacity = shape.max_seq && (o->hot_tokens || shape.max_seq < v.kv_tokens) ? shape.max_seq : v.kv_tokens;
-    *vocab = shape.vocab;
-    g->bits = dtype == NABI_DTYPE_P3250 ? 3.25 : dtype == NABI_DTYPE_P3125 ? 3.125 : 2.125;
     *m = (nabi_run_memory){v.panels, v.norms, v.embed_host, v.head, v.kv, v.kv_page,
-                           v.kv_frames, v.kv_tokens, v.scratch, v.total, v.embed_host};
+                           v.kv_frames, v.kv_tokens, v.scratch, v.total, v.embed_host, v.routers};
     return 0;
 }
 
@@ -759,19 +796,27 @@ static double acceptance_rate(const cuda_api *g) {
     return g->stats.drafted ? (double)g->stats.accepted / g->stats.drafted : 0.0;
 }
 
-static void print_json(const options *o, const cuda_api *g, nabi_run_memory m, nabi_run_stats k,
-                       const output *out, const char *status, speeds s) {
+static void json_model(const options *o, const nabi_file_header *h) {
     const char *slash = strrchr(o->model, '/'), *name = slash ? slash + 1 : o->model;
     fputs("{\"model\":", stdout);
     json_string(name, strlen(name));
-    if (o->cuda) printf(",\"bits_per_weight\":%g", g->bits);
+    printf(",\"version\":%u,\"bits_per_weight\":%g,\"backend\":\"%s\",\"kv_quant\":\"%s\"",
+           h->version, 8.0 * h->panel_bytes / h->panel_rows / h->panel_cols, o->cuda ? "cuda" : "cpu",
+           o->kv_quant == NABI_CUDA_KV_Q4 ? "q4" : o->kv_quant == NABI_CUDA_KV_Q8 ? "q8" : "fp16");
+    if (h->version == NABI_FILE_VERSION_MOE)
+        printf(",\"num_experts\":%u,\"num_experts_per_tok\":%u,\"moe_intermediate\":%u",
+               h->num_experts, h->num_experts_per_tok, h->moe_intermediate);
+}
+
+static void print_json(const options *o, const nabi_file_header *h, const cuda_api *g, nabi_run_memory m, nabi_run_stats k,
+                       const output *out, const char *status, speeds s) {
+    json_model(o, h);
     if (o->spec) {
         printf(",\"spec\":{\"emitted\":%u,\"passes\":%u,\"drafted\":%u,\"accepted\":%u,\"acceptance_rate\":%.17g}",
                g->stats.emitted, g->stats.passes, g->stats.drafted, g->stats.accepted, acceptance_rate(g));
     }
-    printf(",\"backend\":\"%s\",\"status\":\"%s\",\"bench\":%s,\"prompt_tokens\":%zu,\"new_tokens\":%zu",
-           o->cuda ? "cuda" : "cpu", status,
-           o->bench ? "true" : "false", out->prompt_done, out->n);
+    printf(",\"status\":\"%s\",\"bench\":%s,\"prompt_tokens\":%zu,\"new_tokens\":%zu",
+           status, o->bench ? "true" : "false", out->prompt_done, out->n);
     fputs(",\"tokens\":[", stdout);
     for (size_t i = 0; i < out->n; i++) printf("%s%u", i ? "," : "", out->ids[i]);
     fputs("],\"text\":", stdout);
@@ -785,9 +830,9 @@ static void print_json(const options *o, const cuda_api *g, nabi_run_memory m, n
     json_rate("decode_ms_median", s.median_ms);
 #define U(x) (unsigned long long)(x)
     printf(",\"memory\":{\"panels\":%llu,\"norms\":%llu,\"embed\":%llu,\"head\":%llu,\"kv\":%llu,\"kv_page\":%llu,"
-           "\"kv_frames\":%llu,\"kv_tokens\":%llu,\"scratch\":%llu,\"device\":%llu,\"host\":%llu}",
+           "\"kv_frames\":%llu,\"kv_tokens\":%llu,\"scratch\":%llu,\"device\":%llu,\"host\":%llu,\"routers\":%llu}",
            U(m.panels), U(m.norms), U(m.embed), U(m.head), U(m.kv), U(m.kv_page), U(m.kv_frames), U(m.kv_tokens),
-           U(m.scratch), U(m.device), U(m.host));
+           U(m.scratch), U(m.device), U(m.host), U(m.routers));
     printf(",\"kv\":{\"pages\":%llu,\"resident\":%llu,\"evicted\":%llu,\"prefetched\":%llu,\"host_bytes\":%llu}}\n",
            U(k.pages), U(k.resident), U(k.evicted), U(k.prefetched), U(k.host_bytes));
 #undef U
@@ -813,22 +858,96 @@ static void print_speeds(FILE *f, nabi_run_memory m, nabi_run_stats k, const out
     }
 }
 
+/* Cross entropy of the target under the full, unmodified output distribution. */
+static double token_loss(const float *row, uint32_t vocab, uint32_t target) {
+    double peak = row[0];
+    for (uint32_t i = 1; i < vocab; i++)
+        if (row[i] > peak) peak = row[i];
+    double sum = 0;
+    for (uint32_t i = 0; i < vocab; i++) sum += exp(row[i] - peak);
+    return (peak - row[target]) + log(sum);
+}
+
+/* One contiguous token stream. At a reset the last target becomes the first input.
+ * Thus the partial tail and all cross-window targets count, each exactly once. */
+static int perplexity(const options *o, const nabi_file_header *h, cuda_api *g, nabi_run *r,
+                      const uint32_t *ids, size_t n, size_t context) {
+    if (!context || (o->max_seq && o->max_seq > context))
+        return complain("requested --ppl context does not fit; raise --kv-budget-mb or lower --max-seq");
+    const size_t vocab = h->vocab;
+    const uint32_t width = o->cuda ? NABI_CUDA_KMAX : nabi_file_has_3bit(h) ? NABI3_KMAX : NABI_RUN_SPEC_K;
+    float *rows = calloc(vocab, width * sizeof *rows);
+    if (!rows) return complain("out of memory");
+    double nll = 0;
+    size_t windows = 0;
+    const uint64_t start = now_ns();
+    for (size_t at = 0; at < n - 1;) {
+        if (o->cuda) g->reset(g->engine);
+        else nabi_run_reset(r);
+        const size_t end = n - 1 - at < context ? n - 1 : at + context;
+        const double previous = nll;
+        while (at < end) {
+            const uint32_t k = end - at < width ? (uint32_t)(end - at) : width;
+            const int rc = o->cuda ? g->step(g->engine, ids + at, k, rows, NULL, NULL)
+                                   : nabi_run_step_k(r, ids + at, k, rows);
+            if (rc) {
+                free(rows);
+                return complain("scoring input %zu: %s", at, rc == NABI_RUN_KV_FULL ? "KV cache full" :
+                                o->cuda ? g->error(g->engine) : nabi_run_error(r));
+            }
+            for (uint32_t j = 0; j < k; j++)
+                nll += token_loss(rows + j * vocab, h->vocab, ids[at + j + 1]);
+            if (!isfinite(nll)) {
+                free(rows);
+                return complain("non-finite loss at inputs %zu..%zu", at, at + k - 1);
+            }
+            at += k;
+        }
+        ++windows;
+        if (o->stats) fprintf(stderr, "window %zu, %zu/%zu targets, window NLL %.17g, mean NLL %.8f\n",
+                              windows, at, n - 1, nll - previous, nll / at);
+    }
+    const double seconds = (now_ns() - start) * 1e-9;
+    free(rows);
+    const double mean = nll / (n - 1), ppl = exp(mean);
+    if (!isfinite(ppl)) return complain("perplexity overflow");
+    if (o->json) {
+        json_model(o, h);
+        printf(",\"tokens\":%zu,\"scored_tokens\":%zu,\"context\":%zu,\"windows\":%zu,"
+               "\"tokens_crc32\":\"%08lx\",\"nll\":%.17g,\"mean_nll\":%.17g,\"ppl\":%.17g,\"seconds\":%.9f",
+               n, n - 1, context, windows, crc32_z(0, (const unsigned char *)ids, n * sizeof *ids),
+               nll, mean, ppl, seconds);
+        json_rate("score_tok_s", seconds > 0 ? (n - 1) / seconds : -1);
+        puts("}");
+    } else {
+        printf("PPL %.8f over %zu targets in %zu windows (context %zu, mean NLL %.8f)\n",
+               ppl, n - 1, windows, context, mean);
+    }
+    return 0;
+}
+
 static int run(const options *o, const nabi_tokenizer *tok, nabi_run *r) {
     output out = {.o = o, .tok = tok};
     cuda_api g = {0};
     nabi_run_memory m;
-    uint32_t vocab = 0;
+    nabi_file_header header;
     uint32_t *prompt = NULL;
     size_t n_prompt = 0;
     int result = -1;
     if (o->cuda) {
-        if (open_cuda(&g, o, &m, &vocab)) goto done;
+        if (open_cuda(&g, o, &m, &header)) goto done;
     } else {
         nabi_run_get_memory(r, &m);
-        vocab = nabi_run_info(r)->vocab;
+        header = *nabi_run_info(r);
     }
-    if (make_prompt(o, tok, vocab, &prompt, &n_prompt)) goto done;
     const uint64_t capacity = o->cuda ? g.capacity : o->max_seq && o->max_seq < m.kv_tokens ? o->max_seq : m.kv_tokens;
+    if (o->ppl) {
+        if (read_corpus(o->ppl, tok, header.vocab, &prompt, &n_prompt)) goto done;
+        const uint32_t limit = header.max_positions;
+        result = perplexity(o, &header, &g, r, prompt, n_prompt, limit && limit < capacity ? limit : capacity);
+        goto done;
+    }
+    if (make_prompt(o->prompt, o->prompt ? strlen(o->prompt) : 0, tok, header.vocab, &prompt, &n_prompt)) goto done;
     const char *remedy = capacity == o->max_seq || o->hot_tokens ? "--max-seq" : "--kv-budget-mb";
     if (n_prompt > capacity) {
         complain("the prompt has %zu tokens but the KV cache holds %llu; raise %s", n_prompt,
@@ -879,7 +998,7 @@ static int run(const options *o, const nabi_tokenizer *tok, nabi_run *r) {
         } else nabi_run_get_stats(r, &k);
     }
     if (o->json) {
-        print_json(o, &g, m, k, &out, status, s);
+        print_json(o, &header, &g, m, k, &out, status, s);
     } else {
         FILE *f = o->bench ? stdout : stderr;
         print_speeds(f, m, k, &out, status, s);

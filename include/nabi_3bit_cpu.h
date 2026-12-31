@@ -64,6 +64,47 @@ int nabi3_gemm_q(nabi_isa isa, const void *panels, int scales, size_t rows, size
 int nabi3_gemv(const void *panels, int scales, size_t rows, size_t cols,
                const float *x, float *y, int threads);
 
+/* ---- mixture of experts ----------------------------------------------------
+ *
+ * The MLP of a version 4 layer, as Qwen3MoeSparseMoeBlock with norm_topk_prob:
+ *
+ *     logit  = router . x                       num_experts values
+ *     id     = the top_k largest logits, best first; of equal ones the lowest id
+ *     weight = exp(logit - max), normalized over the chosen experts
+ *     y      = sum of weight * down(silu(gate(x)) * up(x)) over them, best first
+ *
+ * The softmax over all experts cancels out in the normalization. The weight goes into the activation
+ * scales of `down`, so it changes no code. With one expert of weight 1 the result has the bits of the
+ * dense MLP. Results do not depend on the batch, the thread count or the ISA. */
+typedef struct {
+    size_t hidden, inter;     /* model width, width of one expert; multiples of 128 */
+    uint32_t experts, top_k;  /* top_k <= NABI_MOE_TOP_K_MAX */
+    int scales, hadamard;
+    const uint16_t *router;   /* [experts][hidden] BF16 */
+    const void *gate_up;      /* [experts] matrices of 2 * inter rows and hidden inputs, gate first */
+    const void *down;         /* [experts] matrices of hidden rows and inter inputs */
+} nabi3_moe;
+
+typedef struct {
+    uint32_t id[NABI_MOE_TOP_K_MAX];
+    float weight[NABI_MOE_TOP_K_MAX];
+} nabi3_route;
+
+/* Router alone: x is [k][hidden], logits [k][experts], routes [k]. If a logit is not finite, the route is
+ * experts 0 .. top_k - 1 with NaN weights: every address stays valid and the error reaches the output.
+ * Returns 0, or -1 on a bad shape or k. */
+int nabi3_moe_route(nabi_isa isa, const nabi3_moe *m, const float *x, int k, float *logits, nabi3_route *routes,
+                    int threads);
+
+/* Bytes nabi3_moe_ffn() needs for up to k tokens, 64-byte aligned; 0 on a bad shape or k. */
+size_t nabi3_moe_scratch(const nabi3_moe *m, int k);
+
+/* x and y are [k][hidden], 1 <= k <= NABI3_KMAX. An expert chosen by several tokens is read once.
+ * Afterwards the scratch starts with nabi3_route[k]. If trace is not NULL it receives the activation codes,
+ * [k][hidden] of the experts' common input and then [k][top_k][inter] of `down`. */
+int nabi3_moe_ffn(nabi_isa isa, const nabi3_moe *m, const float *x, int k, float *y, void *scratch,
+                  int8_t *trace, int threads);
+
 /* 1 if the AVX2 kernel is compiled in and this CPU can run it. */
 int nabi3_have_avx2(void);
 

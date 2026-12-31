@@ -18,6 +18,15 @@
  * loading is a copy. Its activations are rounded to INT8, [-127, 127], instead of [-31, 31]. A panel is 1536 bytes of codes, uint32_t[3][8][4][4], and then one (3.125 bits) or
  * two (3.25 bits) binary16 scales for each of its 32 rows; see panel3 there. All 3-bit panels of a
  * file have the size panel_bytes of its header. The CPU runners execute them with src/nabi_3bit_cpu.c.
+ *
+ * Version 4 is version 3 with a mixture of experts (Qwen3-MoE) in place of every dense MLP. The version 3
+ * format is frozen and has no such tensors, hence the new number. num_experts, num_experts_per_tok and
+ * moe_intermediate are set, and intermediate is num_experts_per_tok * moe_intermediate, the width that is
+ * active for one token. A layer has, instead of mlp.gate_proj, up_proj and down_proj:
+ *     mlp.gate.weight                    BF16, [num_experts][hidden], the router
+ *     mlp.experts.gate_up_proj.nabi_panels   [num_experts][hidden/128][gate rows/32, then up rows/32]
+ *     mlp.experts.down_proj.nabi_panels      [num_experts][moe_intermediate/128][hidden/32]
+ * so the matrices of one expert are contiguous and are ordinary version 3 matrices. See docs/NABI_V4_SPEC.md.
  */
 #ifndef NABI_BLOCK_H
 #define NABI_BLOCK_H
@@ -34,6 +43,9 @@ extern "C" {
 enum {
     NABI_FILE_VERSION = 1,
     NABI_FILE_VERSION_3BIT = 3,
+    NABI_FILE_VERSION_MOE = 4, /* 3-bit panels and a mixture of experts */
+    NABI_MOE_TOP_K_MAX = 8,
+    NABI_MOE_EXPERTS_MAX = 65535,
     NABI_FILE_ALIGN = 64,
     NABI_FILE_ENDIAN = 0x01020304,
 
@@ -48,7 +60,7 @@ enum {
     NABI_DTYPE_BF16 = 4,
     NABI_DTYPE_Q4_0 = 5, /* 18 bytes per 32 weights */
     NABI_DTYPE_Q8_0 = 6, /* 34 bytes per 32 weights */
-    NABI_DTYPE_P3125 = 7, /* 3-bit panels, version 3 only: one scale per row and 128 inputs */
+    NABI_DTYPE_P3125 = 7, /* 3-bit panels, versions 3 and 4: one scale per row and 128 inputs */
     NABI_DTYPE_P3250 = 8, /*                               one per row and 64 inputs */
 
     NABI_P3125_BYTES = 1600,
@@ -65,7 +77,13 @@ typedef struct {
     double rms_eps, rope_theta;
     uint32_t panel_rows, panel_cols, panel_bytes, align;
     uint32_t toc_crc32;
-    uint8_t reserved[132];
+    union {
+        uint8_t reserved[132]; /* versions 1 and 3: 0 */
+        struct { /* version 4 */
+            uint32_t num_experts, num_experts_per_tok, moe_intermediate;
+            uint8_t moe_reserved[120]; /* 0, and nabi_file_open() insists on it */
+        };
+    };
 } nabi_file_header;
 
 typedef struct {
@@ -77,6 +95,11 @@ typedef struct {
 
 _Static_assert(sizeof(nabi_file_header) == 256, "header is 256 bytes");
 _Static_assert(sizeof(nabi_file_tensor) == 128, "tensor entry is 128 bytes");
+
+/* 3-bit panels and INT8 activations. */
+static inline int nabi_file_has_3bit(const nabi_file_header *h) {
+    return h->version == NABI_FILE_VERSION_3BIT || h->version == NABI_FILE_VERSION_MOE;
+}
 
 typedef struct nabi_file nabi_file;
 typedef struct nabi_block nabi_block;
@@ -103,7 +126,7 @@ long nabi_block_step(nabi_block *b, const float *x, float *y);
 
 /* For tests: copy the activation codes of every later step into `codes`, which must
  * hold nabi_block_trace_len() entries. Order: q/k/v input, o input, gate/up input,
- * down input. NULL turns it off. */
+ * down input. NULL turns it off. With experts, the down inputs of the chosen ones, best first. */
 size_t nabi_block_trace_len(const nabi_block *b);
 void nabi_block_trace(nabi_block *b, int8_t *codes);
 

@@ -357,19 +357,27 @@ static void run_shard(const gemm_job *j, size_t first, size_t last) {
 
 enum { POOL_MAX = 256 };
 
+/* Work of `items` independent pieces: run(ctx, first, last) does the pieces first .. last - 1. */
+typedef void (*pool_fn)(const void *ctx, size_t first, size_t last);
+typedef struct {
+    pool_fn run;
+    const void *ctx;
+    size_t items;
+} pool_job;
+
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t work, done;
     pthread_t th[POOL_MAX];
     int n, started, stop, left, generation, shards;
-    gemm_job job;
+    pool_job job;
 } pool = {.mu = PTHREAD_MUTEX_INITIALIZER,
           .work = PTHREAD_COND_INITIALIZER,
           .done = PTHREAD_COND_INITIALIZER};
 
-static void shard_bounds(size_t outs, int shards, int id, size_t *first, size_t *last) {
-    *first = outs * (size_t)id / (size_t)shards;
-    *last = outs * (size_t)(id + 1) / (size_t)shards;
+static void shard_bounds(size_t items, int shards, int id, size_t *first, size_t *last) {
+    *first = items * (size_t)id / (size_t)shards;
+    *last = items * (size_t)(id + 1) / (size_t)shards;
 }
 
 static void *worker(void *arg) {
@@ -384,16 +392,16 @@ static void *worker(void *arg) {
             return NULL;
         }
         seen = pool.generation;
-        const gemm_job job = pool.job;
+        const pool_job job = pool.job;
         const int shards = pool.shards;
         pthread_mutex_unlock(&pool.mu);
 
         /* Workers past the requested count sit this job out. Bits stay
-         * independent of the count: each output panel still has one owner. */
+         * independent of the count: each piece still has one owner. */
         if (id < shards) {
             size_t first, last;
-            shard_bounds(job.outs, shards, id, &first, &last);
-            run_shard(&job, first, last);
+            shard_bounds(job.items, shards, id, &first, &last);
+            job.run(job.ctx, first, last);
 
             pthread_mutex_lock(&pool.mu);
             if (--pool.left == 0) pthread_cond_signal(&pool.done);
@@ -424,49 +432,60 @@ static void pool_ensure(int target) {
     pthread_mutex_unlock(&pool_start);
 }
 
-static int gemm_q_run(nabi_isa isa, const void *panels, int scales, size_t rows, size_t cols,
-                      const int8_t *q, const float *ax, int k, float *y, int threads) {
-    if (!panels || !q || !ax || !y || (scales != 1 && scales != 2) || k < 1 || k > NABI3_KMAX ||
-        rows % NABI_ROWS || cols % NABI_COLS || !rows || !cols)
-        return -1;
-    gemm_job job = {.panels = panels,
-                    .scales = scales,
-                    .k = k,
-                    .panel_bytes = nabi3_panel_bytes(scales),
-                    .rows = rows,
-                    .outs = rows / NABI_ROWS,
-                    .groups = cols / NABI_COLS,
-                    .q = q,
-                    .ax = ax,
-                    .y = y};
-#if NABI_X86
-    job.avx2 = isa == NABI_ISA_AVX2 && nabi3_have_avx2();
-#else
-    (void)isa;
-    job.avx2 = 0;
-#endif
+/* threads as in nabi3_gemm(). Returns when every piece is done. */
+static void pool_run(pool_fn run, const void *ctx, size_t items, int threads) {
     if (threads > 0) pin_cpu(0);
-    const int cpus = (threads == 1 || job.outs == 1) ? 1 : online_cpus();
+    const int cpus = (threads == 1 || items == 1) ? 1 : online_cpus();
     if (threads <= 0 || threads > cpus) threads = cpus;
-    if ((size_t)threads > job.outs) threads = (int)job.outs;
+    if ((size_t)threads > items) threads = (int)items;
     if (threads > 1) {
         pool_ensure(cpus);
         if (threads > pool.n) threads = pool.n;
     }
     if (threads <= 1) {
-        run_shard(&job, 0, job.outs);
-        return 0;
+        run(ctx, 0, items);
+        return;
     }
     /* One caller at a time: the runner projects on a single thread, and the
      * pool itself does the sharding. */
     pthread_mutex_lock(&pool.mu);
-    pool.job = job;
+    pool.job = (pool_job){run, ctx, items};
     pool.shards = threads;
     pool.left = threads;
     pool.generation++;
     pthread_cond_broadcast(&pool.work);
     while (pool.left) pthread_cond_wait(&pool.done, &pool.mu);
     pthread_mutex_unlock(&pool.mu);
+}
+
+static void run_gemm(const void *ctx, size_t first, size_t last) { run_shard(ctx, first, last); }
+
+static int use_avx2(nabi_isa isa) {
+#if NABI_X86
+    return isa == NABI_ISA_AVX2 && nabi3_have_avx2();
+#else
+    (void)isa;
+    return 0;
+#endif
+}
+
+static int gemm_q_run(nabi_isa isa, const void *panels, int scales, size_t rows, size_t cols,
+                      const int8_t *q, const float *ax, int k, float *y, int threads) {
+    if (!panels || !q || !ax || !y || (scales != 1 && scales != 2) || k < 1 || k > NABI3_KMAX ||
+        rows % NABI_ROWS || cols % NABI_COLS || !rows || !cols)
+        return -1;
+    const gemm_job job = {.panels = panels,
+                          .scales = scales,
+                          .k = k,
+                          .avx2 = use_avx2(isa),
+                          .panel_bytes = nabi3_panel_bytes(scales),
+                          .rows = rows,
+                          .outs = rows / NABI_ROWS,
+                          .groups = cols / NABI_COLS,
+                          .q = q,
+                          .ax = ax,
+                          .y = y};
+    pool_run(run_gemm, &job, job.outs, threads);
     return 0;
 }
 
@@ -531,4 +550,267 @@ int nabi3_gemm(const void *panels, int scales, size_t rows, size_t cols, const f
 int nabi3_gemv(const void *panels, int scales, size_t rows, size_t cols, const float *x, float *y,
                int threads) {
     return nabi3_gemm(panels, scales, rows, cols, x, 1, y, threads);
+}
+
+/* ---- mixture of experts --------------------------------------------------- */
+
+enum { MOE_LANES = 32, MOE_PAIRS = NABI3_KMAX * NABI_MOE_TOP_K_MAX };
+
+static float bf16_to_f32(uint16_t h) {
+    const uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* Router row . x. The order of the sums is fixed, 32 lanes and then halves, so that both versions give the
+ * same bits: a last bit can decide which of two close experts is chosen. */
+static float router_dot_scalar(const uint16_t *w, const float *x, size_t n) {
+    float s[MOE_LANES] = {0};
+    for (size_t i = 0; i < n; i += MOE_LANES)
+        for (size_t l = 0; l < MOE_LANES; l++) s[l] = fmaf(bf16_to_f32(w[i + l]), x[i + l], s[l]);
+    for (size_t half = MOE_LANES / 2; half; half /= 2)
+        for (size_t l = 0; l < half; l++) s[l] += s[l + half];
+    return s[0];
+}
+
+#if NABI_X86
+AVX2_FN static float router_dot_avx2(const uint16_t *w, const float *x, size_t n) {
+    __m256 s[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (size_t i = 0; i < n; i += MOE_LANES)
+        for (size_t v = 0; v < 4; v++) {
+            const __m128i h = _mm_loadu_si128((const __m128i *)(const void *)(w + i + 8 * v));
+            const __m256 f = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+            s[v] = _mm256_fmadd_ps(f, _mm256_loadu_ps(x + i + 8 * v), s[v]);
+        }
+    const __m256 t = _mm256_add_ps(_mm256_add_ps(s[0], s[2]), _mm256_add_ps(s[1], s[3]));
+    __m128 q = _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));
+    q = _mm_add_ps(q, _mm_movehl_ps(q, q));
+    return _mm_cvtss_f32(_mm_add_ss(q, _mm_movehdup_ps(q)));
+}
+#endif
+
+static int moe_valid(const nabi3_moe *m, int k) {
+    return m && k >= 1 && k <= NABI3_KMAX && m->hidden && m->inter && m->hidden % NABI_COLS == 0 &&
+           m->inter % NABI_COLS == 0 && m->hidden <= 1u << 24 && m->inter <= 1u << 24 && m->experts &&
+           m->experts <= NABI_MOE_EXPERTS_MAX && m->top_k && m->top_k <= NABI_MOE_TOP_K_MAX &&
+           m->top_k <= m->experts && (m->scales == 1 || m->scales == 2);
+}
+
+typedef struct {
+    const nabi3_moe *m;
+    const float *x;
+    float *logits;
+    int k, avx2;
+} router_job;
+
+static void run_router(const void *ctx, size_t first, size_t last) {
+    const router_job *j = ctx;
+    const size_t H = j->m->hidden;
+    for (size_t e = first; e < last; e++)
+        for (int t = 0; t < j->k; t++) {
+            const uint16_t *w = j->m->router + e * H;
+            const float *x = j->x + (size_t)t * H;
+            float *to = j->logits + (size_t)t * j->m->experts + e;
+#if NABI_X86
+            if (j->avx2) *to = router_dot_avx2(w, x, H);
+            else
+#endif
+                *to = router_dot_scalar(w, x, H);
+        }
+}
+
+static void choose_experts(const float *logits, uint32_t experts, uint32_t top_k, nabi3_route *r) {
+    float best[NABI_MOE_TOP_K_MAX];
+    uint32_t n = 0;
+    int finite = 1;
+    memset(r, 0, sizeof *r);
+    for (uint32_t e = 0; e < experts; e++) {
+        const float v = logits[e];
+        finite &= isfinite(v) != 0;
+        if (n == top_k && !(v > best[n - 1])) continue; /* an equal one with a lower id stays */
+        uint32_t at = n < top_k ? n++ : n - 1;
+        for (; at && v > best[at - 1]; at--) best[at] = best[at - 1], r->id[at] = r->id[at - 1];
+        best[at] = v, r->id[at] = e;
+    }
+    float total = 0;
+    for (uint32_t s = 0; finite && s < top_k; s++) total += r->weight[s] = expf(best[s] - best[0]);
+    for (uint32_t s = 0; s < top_k; s++) {
+        if (!finite) r->id[s] = s;
+        r->weight[s] = finite ? r->weight[s] / total : NAN;
+    }
+}
+
+int nabi3_moe_route(nabi_isa isa, const nabi3_moe *m, const float *x, int k, float *logits, nabi3_route *routes,
+                    int threads) {
+    if (!moe_valid(m, k) || !m->router || !x || !logits || !routes) return -1;
+    const router_job job = {m, x, logits, k, use_avx2(isa)};
+    pool_run(run_router, &job, m->experts, threads);
+    for (int t = 0; t < k; t++) choose_experts(logits + (size_t)t * m->experts, m->experts, m->top_k, &routes[t]);
+    return 0;
+}
+
+/* Orthonormal Walsh-Hadamard transform in Sylvester order, as in nabi_run.c. */
+static void hadamard128(float z[NABI_COLS]) {
+    for (size_t half = 1; half < NABI_COLS; half *= 2)
+        for (size_t i = 0; i < NABI_COLS; i += 2 * half) {
+            float *restrict lo = z + i, *restrict hi = z + i + half;
+            for (size_t j = 0; j < half; j++) {
+                const float a = lo[j], b = hi[j];
+                lo[j] = a + b;
+                hi[j] = a - b;
+            }
+        }
+    for (size_t i = 0; i < NABI_COLS; i++) z[i] *= 0.088388347648318440550f; /* 1 / sqrt(128) */
+}
+
+static void encode(const float *x, size_t cols, int hadamard, float weight, int8_t *q, float *ax) {
+    for (size_t g = 0; g < cols / NABI_COLS; g++) {
+        float z[NABI_COLS];
+        memcpy(z, x + g * NABI_COLS, sizeof z);
+        if (hadamard) hadamard128(z);
+        ax[g] = nabi3_quantize_activations(z, q + g * NABI_COLS) * weight;
+    }
+}
+
+/* A pair is one expert of one token. Pairs are sorted by expert, so that the tokens of an expert are
+ * neighbours and make one product. */
+typedef struct {
+    uint32_t expert;
+    uint16_t token, slot;
+} moe_pair;
+
+typedef struct {
+    const nabi3_moe *m;
+    int k;
+    nabi3_route *routes;
+    float *logits;    /* [k][experts] */
+    int8_t *code;     /* [k][hidden]: the input */
+    float *ax;        /* [k][hidden / 128] */
+    int8_t *in_code;  /* [pairs][hidden], [pairs][inter] below: inputs of the products */
+    float *in_ax;
+    float *gate_up;   /* [pairs][2 * inter] */
+    int8_t *mid_code;
+    float *mid_ax;
+    float *out;       /* [pairs][hidden] */
+    moe_pair pair[MOE_PAIRS];
+    size_t pairs;
+    gemm_job job[MOE_PAIRS]; /* one per expert that was chosen */
+    size_t jobs;
+} moe_state;
+
+static size_t moe_place(moe_state *s, uint8_t *base) {
+    const size_t k = (size_t)s->k, pairs = k * s->m->top_k, H = s->m->hidden, I = s->m->inter, f = sizeof(float);
+    size_t used = 0;
+#define TAKE(p, bytes) (s->p = base ? (void *)(base + used) : NULL, used += ((bytes) + 63) & ~(size_t)63)
+    TAKE(routes, k * sizeof *s->routes); /* first, see the header */
+    TAKE(logits, k * s->m->experts * f);
+    TAKE(code, k * H);
+    TAKE(ax, k * (H / NABI_COLS) * f);
+    TAKE(in_code, pairs * H);
+    TAKE(in_ax, pairs * (H / NABI_COLS) * f);
+    TAKE(gate_up, pairs * 2 * I * f);
+    TAKE(mid_code, pairs * I);
+    TAKE(mid_ax, pairs * (I / NABI_COLS) * f);
+    TAKE(out, pairs * H * f);
+#undef TAKE
+    return used;
+}
+
+size_t nabi3_moe_scratch(const nabi3_moe *m, int k) {
+    if (!moe_valid(m, k)) return 0;
+    moe_state s = {.m = m, .k = k};
+    return moe_place(&s, NULL);
+}
+
+/* The output panels of all jobs, one after another. All jobs have the same number of them. */
+static void run_experts(const void *ctx, size_t first, size_t last) {
+    const moe_state *s = ctx;
+    const size_t outs = s->job[0].outs;
+    while (first < last) {
+        const size_t i = first / outs, end = (i + 1) * outs < last ? (i + 1) * outs : last;
+        run_shard(&s->job[i], first - i * outs, end - i * outs);
+        first = end;
+    }
+}
+
+static void run_middle(const void *ctx, size_t first, size_t last) {
+    const moe_state *s = ctx;
+    const size_t I = s->m->inter;
+    for (size_t p = first; p < last; p++) {
+        const float *g = s->gate_up + p * 2 * I;
+        float *u = s->gate_up + p * 2 * I + I;
+        for (size_t i = 0; i < I; i++) u[i] *= g[i] / (1.0f + expf(-g[i]));
+        encode(u, I, s->m->hadamard, s->routes[s->pair[p].token].weight[s->pair[p].slot], s->mid_code + p * I,
+               s->mid_ax + p * (I / NABI_COLS));
+    }
+}
+
+/* One product per chosen expert; pair p has its input and output at place p. */
+static void experts_product(moe_state *s, int avx2, const uint8_t *bank, size_t rows, size_t cols, const int8_t *q,
+                            const float *ax, float *y, int threads) {
+    const int bytes = nabi3_panel_bytes(s->m->scales);
+    const size_t stride = rows / NABI_ROWS * (cols / NABI_COLS) * (size_t)bytes;
+    s->jobs = 0;
+    for (size_t p = 0, n; p < s->pairs; p += n) {
+        for (n = 1; p + n < s->pairs && s->pair[p + n].expert == s->pair[p].expert;) n++;
+        s->job[s->jobs++] = (gemm_job){.panels = bank + s->pair[p].expert * stride,
+                                       .scales = s->m->scales,
+                                       .k = (int)n, /* <= k: a token chooses an expert once */
+                                       .avx2 = avx2,
+                                       .panel_bytes = bytes,
+                                       .rows = rows,
+                                       .outs = rows / NABI_ROWS,
+                                       .groups = cols / NABI_COLS,
+                                       .q = q + p * cols,
+                                       .ax = ax + p * (cols / NABI_COLS),
+                                       .y = y + p * rows};
+    }
+    pool_run(run_experts, s, s->jobs * (rows / NABI_ROWS), threads);
+}
+
+int nabi3_moe_ffn(nabi_isa isa, const nabi3_moe *m, const float *x, int k, float *y, void *scratch, int8_t *trace,
+                  int threads) {
+    if (!moe_valid(m, k) || !m->gate_up || !m->down || !x || !y || !scratch) return -1;
+    moe_state s;
+    s.m = m, s.k = k, s.pairs = 0, s.jobs = 0;
+    moe_place(&s, scratch);
+    if (nabi3_moe_route(isa, m, x, k, s.logits, s.routes, threads)) return -1;
+
+    const size_t H = m->hidden, I = m->inter, groups = H / NABI_COLS;
+    size_t place[NABI3_KMAX][NABI_MOE_TOP_K_MAX];
+    for (int t = 0; t < k; t++) {
+        encode(x + (size_t)t * H, H, m->hadamard, 1.0f, s.code + (size_t)t * H, s.ax + (size_t)t * groups);
+        for (uint32_t i = 0; i < m->top_k; i++) { /* insertion sort by expert; stable, so by token too */
+            const moe_pair new = {s.routes[t].id[i], (uint16_t)t, (uint16_t)i};
+            size_t at = s.pairs++;
+            for (; at && s.pair[at - 1].expert > new.expert; at--) s.pair[at] = s.pair[at - 1];
+            s.pair[at] = new;
+        }
+    }
+    for (size_t p = 0; p < s.pairs; p++) {
+        const size_t t = s.pair[p].token;
+        place[t][s.pair[p].slot] = p;
+        memcpy(s.in_code + p * H, s.code + t * H, H);
+        memcpy(s.in_ax + p * groups, s.ax + t * groups, groups * sizeof(float));
+    }
+
+    const int avx2 = use_avx2(isa);
+    experts_product(&s, avx2, m->gate_up, 2 * I, H, s.in_code, s.in_ax, s.gate_up, threads);
+    pool_run(run_middle, &s, s.pairs, threads);
+    experts_product(&s, avx2, m->down, H, I, s.mid_code, s.mid_ax, s.out, threads);
+
+    for (int t = 0; t < k; t++) {
+        float *to = y + (size_t)t * H;
+        memcpy(to, s.out + place[t][0] * H, H * sizeof(float));
+        for (uint32_t i = 1; i < m->top_k; i++) {
+            const float *from = s.out + place[t][i] * H;
+            for (size_t c = 0; c < H; c++) to[c] += from[c];
+        }
+        if (!trace) continue;
+        memcpy(trace + (size_t)t * H, s.code + (size_t)t * H, H);
+        for (uint32_t i = 0; i < m->top_k; i++)
+            memcpy(trace + (size_t)k * H + ((size_t)t * m->top_k + i) * I, s.mid_code + place[t][i] * I, I);
+    }
+    return 0;
 }

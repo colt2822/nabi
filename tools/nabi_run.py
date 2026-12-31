@@ -26,14 +26,14 @@ allocation in host RAM. The default is --backend cpu, with a warning if an NVIDI
 The sampling defaults are those Qwen recommends for Qwen3 in thinking mode: temperature 0.6, top-p 0.95,
 top-k 20 and min-p 0, which is off; the engines have no min-p.
 
-The CPU and GPU engines both read 2.125-bit (version 1), 3.125-bit and 3.25-bit (version 3) files.
---vram-target-gb defaults to 4.6, or to 7.2 for version 3.
+The CPU and GPU engines read 2.125-bit (version 1), 3.125-bit and 3.25-bit (version 3 dense or version 4 MoE) files.
+On CUDA, --vram-target-gb defaults to 4.6 for v1, 7.2 for v3 and 17 for v4.
 
 --spec guesses up to three tokens per pass by looking up the last ones earlier in the text, and keeps those
 the model would have chosen. The output is the same with any sampling options, seed included. It is faster on
 text that repeats itself, such as edits, code and quotes, and changes little elsewhere.
 
---self-spec drafts with the outer half of CPU v3 blocks. The full model checks each guess.
+--self-spec drafts with the outer half of CPU v3/v4 blocks. The full model checks each guess.
 Both modes report accepted / drafted as acceptance_rate, or zero for no drafts.
 
 --draft-model FILE uses a second CUDA engine instead of prompt lookup. Both files must use the same
@@ -70,6 +70,7 @@ PAGE_TOKENS = 64
 CUDA_LIB = ROOT / "build" / "libnabi_cuda.so"
 BITRIP_MAX_TOKENS = 2048 * PAGE_TOKENS
 VERSION_3BIT = 3  # of the file; 3.125-bit and 3.25-bit panels run on the CPU and on CUDA
+VERSION_MOE = 4   # the same panels, and a mixture of experts
 CPU_TARGET_GB = 4.6
 EMBED, HEAD = "model.embed_tokens.weight", "lm_head.weight"
 OK, ERROR, KV_FULL, STOPPED, EOS = 0, -1, -2, 1, 2
@@ -119,12 +120,13 @@ class Shape(C.Structure):
     _fields_ = [(n, u32) for n in ("n_layers", "hidden", "intermediate", "heads", "kv_heads", "head_dim",
                                    "vocab", "embed_dtype", "head_dtype", "kv_dtype", "embed_on_host",
                                    "max_positions")]
-    _fields_ += [("kv_budget_bytes", u64), ("max_seq", u64), ("no_qk_norm", u32)]
+    _fields_ += [("kv_budget_bytes", u64), ("max_seq", u64), ("no_qk_norm", u32),
+                 ("num_experts", u32), ("num_experts_per_tok", u32), ("moe_intermediate", u32)]
 
 
 class Memory(C.Structure):
     _fields_ = [(n, u64) for n in ("panels", "norms", "embed", "head", "kv", "kv_page", "kv_frames",
-                                   "kv_tokens", "scratch", "device", "host")]
+                                   "kv_tokens", "scratch", "device", "host", "routers")]
 
 
 class Table(C.Structure):
@@ -156,13 +158,14 @@ class Header(C.Structure):
                 ("tensor_bytes", u32), ("data_offset", u64), ("n_layers", u32), ("hidden", u32),
                 ("intermediate", u32), ("heads", u32), ("kv_heads", u32), ("head_dim", u32), ("vocab", u32),
                 ("max_positions", u32), ("rms_eps", C.c_double), ("rope_theta", C.c_double),
-                ("panel_rows", u32), ("panel_cols", u32), ("panel_bytes", u32), ("align", u32)]
+                ("panel_rows", u32), ("panel_cols", u32), ("panel_bytes", u32), ("align", u32),
+                ("toc_crc32", u32), ("num_experts", u32), ("num_experts_per_tok", u32), ("moe_intermediate", u32)]
 
 
 class CudaVram(C.Structure):  # include/nabi_cuda_engine.h
     _fields_ = [(n, u64) for n in ("panels", "norms", "head", "overlay", "scratch", "kv", "kv_page", "kv_frames",
                                    "kv_tokens", "total", "budget", "embed_host", "host_pages", "device_free",
-                                   "device_total")]
+                                   "device_total", "routers")]
 
 
 class CudaOptions(C.Structure):
@@ -405,7 +408,7 @@ def snapshot(view):
 
 
 def cpu_layers(blocks):
-    """The blocks that draft for CPU v3 --self-spec: half of them, from the two ends."""
+    """The blocks that draft for CPU v3/v4 --self-spec: half of them, from the two ends."""
     mask = bytearray(blocks)
     for i in range(blocks // 2):
         mask[-1 - i // 2 if i % 2 else i // 2] = 1
@@ -536,7 +539,7 @@ class Engine:
         return logits
 
     def step_k(self, tokens, logits=None, *, last_only=False):
-        """Decode up to 16 tokens on v3 or 4 on v1. Returns False if the cache is full.
+        """Decode up to 16 tokens on v3/v4 or 4 tokens on v1. Returns False if the cache is full.
         logits is [k][vocab], [vocab] for last_only, or None to skip the head."""
         k = len(tokens)
         ids = (u32 * k)(*tokens)
@@ -571,11 +574,11 @@ class Engine:
     def generate(self, prompt, max_new, temperature=0.0, top_p=1.0, top_k=0, seed=0, eos=(), on_event=None,
                  spec=False, kv_vault_save=None, kv_vault_load=None, kv_vault_mount=None, kv_vault_offsets=None):
         """Returns (status, new token ids). on_event(Event) may return True to stop.
-        spec=True uses prompt lookup. spec="self" drafts with a subset of CPU v3 blocks.
+        spec=True uses prompt lookup. spec="self" drafts with a subset of CPU v3/v4 blocks.
         Both modes record target verification counts and acceptance_rate in spec_stats.
         """
         if spec not in (False, True, "self"):
-            raise RunError('spec must be False, True (prompt lookup), or "self" (CPU v3)')
+            raise RunError('spec must be False, True (prompt lookup), or "self" (CPU v3/v4)')
         layers = None
         if spec == "self":
             layers = cpu_layers(self.info.n_layers)
@@ -748,6 +751,8 @@ class CudaEngine(Engine):
             m = self.memory()
             if m.kv_page != page:  # a library from before kv_quant ignores it
                 raise RunError(f"{library} does not support --kv-quant {kv_quant}. Run `make cuda-engine`")
+            if h.version == VERSION_MOE and m.routers != h.n_layers * h.num_experts * h.hidden * 2:
+                raise RunError("CUDA engine did not place all BF16 routers on the GPU. Run `make cuda-engine`")
             self.context = limit if hot_tokens else min(limit, m.kv_tokens)
             if max_seq > self.context:
                 raise RunError(f"a context of {max_seq} tokens does not fit, {self.context} do; "
@@ -1200,6 +1205,7 @@ def cuda_report(m, bits, kv_quant="fp16"):
     row = memory_row
     kv = f"KV {dict(q8='Q8_0', q4='Q4_0').get(kv_quant, 'F16')}, {m.kv_frames} x {CudaEngine.PAGE_TOKENS} tokens"
     return "\n".join(["GPU memory (one allocation; the CUDA context comes on top)", row(f"NABI panels, {bits:g} bits", m.panels),
+                      *([row("routers BF16", m.routers)] if m.routers else []),
                       row("norms F32", m.norms), row("head Q8_0", m.head), row(kv, m.kv), row("work buffers", m.scratch),
                       row("DEVICE TOTAL", m.total), row("embedding (host)", m.embed_host),
                       row("free on the card now", m.device_free)])
@@ -1209,7 +1215,8 @@ def memory_report(m, embed_name, head_name, embed_on_host, kv_name, target_gb):
     row = memory_row
     place = "host" if embed_on_host else "device"
     kv = f"KV {kv_name}, {m.kv_frames} x {PAGE_TOKENS} tokens"
-    lines = ["Memory (computed, not measured)", row("NABI panels", m.panels), row("norms F32", m.norms),
+    lines = ["Memory (computed, not measured)", row("NABI panels", m.panels),
+             *([row("routers BF16", m.routers)] if m.routers else []), row("norms F32", m.norms),
              row(f"embedding {embed_name} ({place})", m.embed), row(f"head {head_name}", m.head), row(kv, m.kv),
              row("work buffers", m.scratch), row("DEVICE TOTAL", m.device)]
     if m.host:
@@ -1252,7 +1259,7 @@ def validate_vault_args(ap, a):
 def validate_spec_args(ap, a):
     if getattr(a, "self_spec", False):
         if a.backend != "cpu" or a.spec:
-            ap.error("--self-spec requires CPU v3 and cannot be combined with --spec")
+            ap.error("--self-spec requires CPU v3/v4 and cannot be combined with --spec")
         a.spec = "self"
     if a.draft_model:
         if a.backend != "cuda" or getattr(a, "mock", False):
@@ -1302,12 +1309,12 @@ def parse_args(argv):
                     help="KV cache: q8 holds 1.88 times the tokens in the same memory, q4 3.56 "
                          "times, but neither is bit-exact and q4 loses more (default fp16)")
     ap.add_argument("--draft-model", metavar="FILE", help="small CUDA .nabi model with the same token IDs, up to three guesses per pass")
-    ap.add_argument("--self-spec", action="store_true", help="draft with the outer half of CPU v3 blocks")
+    ap.add_argument("--self-spec", action="store_true", help="draft with the outer half of CPU v3/v4 blocks")
     ap.add_argument("--spec", action="store_true", help="speculative decoding by prompt lookup: the same output, "
                                                         "faster where the text repeats itself")
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--vram-target-gb", type=float, help="compared with the device total; with --backend cuda the hard limit; "
-                                                         "0 is off (default 4.6, or 7.2 for a 3-bit file)")
+                                                         "0 is off (CUDA defaults: v1 4.6, v3 7.2, v4 MoE 17)")
     ap.add_argument("--bench", action="store_true", help="ignore end tokens and print JSON")
     ap.add_argument("--plan-14b", action="store_true", help="print the Qwen3-14B memory table and exit")
     a = ap.parse_args(argv)
@@ -1431,7 +1438,10 @@ def generate(a):
             say("The KV cache is full. Raise --kv-budget-mb" + (" and --vram-target-gb." if cuda else
                                                                 "." if a.bitrip_kv else " or use --bitrip-kv."))
     if a.bench:
-        print(json.dumps({"model": Path(a.nabi).name, "backend": a.backend, "bits_per_weight": weight_bits(header),
+        moe = {k: getattr(header, k) for k in ("num_experts", "num_experts_per_tok", "moe_intermediate")
+               if header.version == VERSION_MOE}
+        print(json.dumps({"model": Path(a.nabi).name, "backend": a.backend, "version": header.version,
+                          "bits_per_weight": weight_bits(header), **moe,
                           "kv_quant": a.kv_quant,
                           "status": STATUS[status], **r, "spec": spec,
                           "memory": as_dict(m), "kv": as_dict(s),

@@ -237,7 +237,8 @@ def map_tensor_name(name, arch):
 def matching_profiles(header):
     """Shape candidates only. The binary format says whether there are QK norms, not which family it is."""
     return [name for name, arch in PROFILES.items()
-            if all(header[k] == getattr(arch, k) for k in DIMS if k != "max_positions")
+            if not header.get("num_experts")  # every profile is dense
+            and all(header[k] == getattr(arch, k) for k in DIMS if k != "max_positions")
             and arch.qk_norm == (not header["flags"] & fmt.NO_QK_NORM)]
 
 

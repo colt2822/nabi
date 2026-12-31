@@ -40,8 +40,9 @@ $(BUILD)/cuda_%.o: src/nabi_%.c $(HEADERS) Makefile | $(BUILD)
 	$(CC) $(BASE) $(CFLAGS) -fPIC -c $< -o $@
 
 CUDA_SRC := src/nabi_cuda_engine.cu src/nabi_spec_cuda.cu
+CUDA_HEADERS := src/nabi_cuda_ops.cuh src/nabi3_cuda_ops.cuh src/nabi_moe_cuda_ops.cuh
 CUDA_OBJ := $(addprefix $(BUILD)/cuda_,kv_vault.o ngram.o kernel.o block_runner.o 3bit_cpu.o)
-$(CUDA_LIB): $(CUDA_SRC) src/nabi_cuda_ops.cuh src/nabi3_cuda_ops.cuh $(CUDA_OBJ) $(HEADERS) Makefile
+$(CUDA_LIB): $(CUDA_SRC) $(CUDA_HEADERS) $(CUDA_OBJ) $(HEADERS) Makefile
 	$(NVCC) -std=c++17 -DNABI_ENABLE_VAULT $(NVCCFLAGS) -Xcompiler -fPIC,-pthread -shared -Xlinker -Bsymbolic -Iinclude \
 	    $(CUDA_SRC) $(CUDA_OBJ) -lcrypto -lz -o $@
 
@@ -49,7 +50,7 @@ $(CUDA_LIB): $(CUDA_SRC) src/nabi_cuda_ops.cuh src/nabi3_cuda_ops.cuh $(CUDA_OBJ
 $(BUILD)/nabi_cuda: src/nabi_cuda.cu $(CUDA_OBJ) $(HEADERS) Makefile
 	$(NVCC) $(NVCCFLAGS) -Iinclude $< $(addprefix $(BUILD)/cuda_,kernel.o block_runner.o 3bit_cpu.o) -o $@
 
-$(BUILD)/nabi_3bit_cuda: src/nabi_3bit_cuda.cu $(CUDA_SRC) src/nabi_cuda_ops.cuh src/nabi3_cuda_ops.cuh $(CUDA_OBJ) $(HEADERS) Makefile
+$(BUILD)/nabi_3bit_cuda: src/nabi_3bit_cuda.cu $(CUDA_SRC) $(CUDA_HEADERS) $(CUDA_OBJ) $(HEADERS) Makefile
 	$(NVCC) -std=c++17 -DNABI_ENABLE_VAULT $(NVCCFLAGS) -Iinclude $< $(CUDA_OBJ) -lcrypto -lz -o $@
 
 cuda-test: $(BUILD)/nabi_cuda $(BUILD)/nabi_3bit_cuda

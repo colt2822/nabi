@@ -144,6 +144,21 @@ class Ollama(Http):
         self.assertEqual(m["details"]["quantization_level"], "3.25-bit")
         self.assertEqual(info["qwen3.block_count"], 40)
 
+    def test_moe_model_file(self):
+        h = sv.nr.Header(version=4, n_layers=48, hidden=2048, intermediate=6144, heads=32, kv_heads=4, head_dim=128,
+                         vocab=151936, panel_rows=32, panel_cols=128, panel_bytes=1664,
+                         num_experts=128, num_experts_per_tok=8, moe_intermediate=768)
+        with tempfile.NamedTemporaryFile() as f:
+            about = sv.describe(f.name, h)
+        with mock.patch.object(self.server.backend, "about", about, create=True):
+            details = self.get("/api/tags")["models"][0]["details"]
+            info = self.post("/api/show", {})["model_info"]
+        self.assertEqual(details["parameter_size"], "30.5B")
+        self.assertEqual(info["general.architecture"], "qwen3moe")
+        self.assertEqual(info["qwen3moe.expert_count"], 128)
+        self.assertEqual(info["qwen3moe.expert_used_count"], 8)
+        self.assertEqual(info["qwen3moe.expert_feed_forward_length"], 768)
+
     def test_chat_streams_by_default(self):
         out = self.lines("/api/chat", ask())
         self.assertEqual("".join(x["message"].get("thinking", "") for x in out), "Let me see.")

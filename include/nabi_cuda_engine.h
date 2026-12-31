@@ -3,6 +3,7 @@
  *
  * One library runs 2.125-bit files (version 1) and 3.125-bit and 3.25-bit files (version 3). The tensors'
  * dtype selects the kernel and the activation range: [-31, 31] with 2.125 bits, INT8 [-127, 127] with 3.
+ * Version 4 files have 3-bit panels and a mixture of experts (Qwen3-MoE) with at most 1024 experts per layer.
  *
  *     token -> Q4_0 row from host RAM -> n_layers blocks -> RMSNorm -> Q8_0 head -> sampler
  *
@@ -33,6 +34,8 @@ enum {
 };
 #define NABI_CUDA_DEFAULT_BUDGET 4600000000ull /* bytes, with 2.125-bit panels */
 #define NABI_CUDA_DEFAULT_BUDGET_3BIT 7200000000ull
+/* Qwen3-30B-A3B with 3.25-bit panels and all 40,960 FP16 KV positions uses 16.55 GB. */
+#define NABI_CUDA_DEFAULT_BUDGET_MOE 17000000000ull
 
 /* Format of the KV cache. Q8_0 and Q4_0 have one binary16 scale per position, head and 32 channels: 136 or 72
  * bytes per head and position instead of 256. F16 is the default and gives the same bits as before Q8_0 existed. */
@@ -49,6 +52,7 @@ typedef struct {
     uint64_t embed_host;               /* stays in the mapped file */
     uint64_t host_pages;               /* pinned RAM holding evicted pages, now */
     uint64_t device_free, device_total; /* from the driver, now; 0 from nabi_cuda_plan */
+    uint64_t routers;                  /* BF16 matrices that choose the experts; part of total */
 } nabi_cuda_vram;
 
 typedef struct {
@@ -58,7 +62,7 @@ typedef struct {
     uint32_t host_tier;        /* keep evicted pages in pinned RAM */
     uint32_t track_pages;      /* fill mass, sketch and query of nabi_cuda_kv_view() */
     uint32_t sketch_layer;     /* as in nabi_run_options */
-    uint64_t vram_budget;      /* 0: the default for the file's panels */
+    uint64_t vram_budget;      /* 0: the default for the file's version */
     uint64_t max_seq;          /* 0: the model's max_positions; see hot_tokens for extension */
     uint32_t kv_quant;         /* NABI_CUDA_KV_* */
     uint32_t hot_tokens;       /* 0: manual paging. Otherwise a multiple of 16, >=64.

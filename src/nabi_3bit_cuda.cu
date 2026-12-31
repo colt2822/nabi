@@ -336,7 +336,7 @@ struct model3 {
 
     model3(const nabi_file *f, const checkpoint *ck, const std::string &source, const char *cache) {
         const nabi_file_header h = *nabi_file_info(f);
-        if (h.version == NABI_FILE_VERSION_3BIT) {
+        if (nabi_file_has_3bit(&h)) {
             in_place(f, h);
             return;
         }
@@ -378,9 +378,11 @@ struct model3 {
         if (cache && (msync(map, HEADER + bytes, MS_SYNC) || rename(part.c_str(), cache))) DIE("%s: cannot be written", cache);
     }
     void in_place(const nabi_file *f, const nabi_file_header &h) {
+        const bool moe = h.version == NABI_FILE_VERSION_MOE; /* two banks of experts instead of gate, up and down */
         for (size_t l = 0; l < h.n_layers; l++)
-            for (int i = 0; i < N_PROJ; i++) {
-                const std::string name = projection_name(l, i) + ".nabi_panels";
+            for (int i = 0; i < (moe ? O + 3 : (int)N_PROJ); i++) {
+                const std::string bank = "model.layers." + std::to_string(l) + ".mlp.experts." + (i == O + 1 ? "gate_up_proj" : "down_proj");
+                const std::string name = (moe && i > O ? bank : projection_name(l, i)) + ".nabi_panels";
                 const nabi_file_tensor *t = nabi_file_find(f, name.c_str());
                 if (!t || t->dtype != DTYPE3)
                     DIE("%s: missing, or not in the %s-bit panels of this build", name.c_str(), SCALES == 1 ? "3.125" : "3.25");
@@ -630,6 +632,134 @@ size_t fused_diff(int k, int source, int groups, cudaStream_t stream, size_t *co
     return bad;
 }
 
+float reduce32(float *s) { /* warp_sum(): distance 1 first */
+    for (int h = 1; h < 32; h *= 2)
+        for (int l = 0; l < 32; l += 2 * h) s[l] += s[l + h];
+    return s[0];
+}
+
+struct moe_result { size_t outputs = 0, bad = 0, routes = 0, bad_routes = 0; };
+
+/* router_kernel and both moe_kernels for k tokens against scalar code, bit for bit. The codes between the two
+ * products are random, so that every kernel is tested by itself. CASE: 0 random logits, 1 equal rows in the router,
+ * 2 a NaN in the last token. On a card expf() may differ from the host's in its last bits, so the weights
+ * of the route are compared within 1e-6. */
+void test_moe(int experts, int top_k, size_t hidden_groups, size_t inter_groups, int k, int kind, bool sm61, cudaStream_t stream, moe_result *res) {
+    const size_t H = hidden_groups * NABI_COLS, M = inter_groups * NABI_COLS;
+    dims d = {};
+    d.hidden = H, d.experts = (size_t)experts, d.top_k = (size_t)top_k, d.expert_inter = M, d.inter = top_k * M;
+    std::vector<uint16_t> gate((size_t)experts * H);
+    std::vector<float> x(k * H), norm(H);
+    for (uint16_t &v : gate) { const float f = 0.1f * gauss(); uint32_t u; memcpy(&u, &f, 4); v = (uint16_t)(u >> 16); }
+    if (kind == 1) for (size_t i = H; i < gate.size(); i++) gate[i] = gate[i - H];
+    for (float &v : x) v = 3 * gauss();
+    for (float &v : norm) v = 0.5f + uniform();
+    if (kind == 2) x[(k - 1) * H + 5] = NAN;
+
+    const size_t up_expert = hidden_groups * 2 * M / NABI_ROWS, down_expert = inter_groups * H / NABI_ROWS; /* panels */
+    std::vector<nabi3_panel> up(experts * up_expert), down(experts * down_expert);
+    for (std::vector<nabi3_panel> *bank : {&up, &down})
+        for (nabi3_panel &p : *bank) {
+            for (size_t w = 0; w < sizeof p / 4; w++) ((uint32_t *)&p)[w] = (uint32_t)(random64() >> 7);
+            for (int r = 0; r < SCALES * NABI_ROWS; r++) p.scale[r / NABI_ROWS][r % NABI_ROWS] = nabi_f32_to_f16(0.002f + 0.05f * uniform());
+        }
+    auto random_inputs = [&](size_t groups) {
+        inputs in(groups, k);
+        in.acts.resize(groups * WIDE);
+        for (int8_t &q : in.q) q = (int8_t)((int)(random64() % (2 * NABI3_QMAX + 1)) - NABI3_QMAX);
+        for (float &v : in.ax) v = 0.001f + 0.1f * uniform();
+        for (float &v : in.sq) v = 100 * uniform();
+        inputs one(groups, 1); /* pack() has room for KMAX tokens per group; here there are up to WIDE */
+        for (int t = 0; t < k; t++) {
+            std::copy_n(&in.q[t * groups * NABI_COLS], groups * NABI_COLS, one.q.begin());
+            std::copy_n(&in.ax[t * groups], groups, one.ax.begin()), std::copy_n(&in.sq[t * groups], groups, one.sq.begin());
+            one.pack();
+            for (size_t g = 0; g < groups; g++) in.acts[g * WIDE + t] = one.acts[g * KMAX];
+        }
+        return in;
+    };
+    const inputs in_up = random_inputs(hidden_groups), in_down = random_inputs(top_k * inter_groups);
+    auto token = [&](const inputs &in, int t) {
+        inputs one(in.groups, 1);
+        std::copy_n(&in.q[t * in.groups * NABI_COLS], in.groups * NABI_COLS, one.q.begin());
+        std::copy_n(&in.ax[t * in.groups], in.groups, one.ax.begin()), std::copy_n(&in.sq[t * in.groups], in.groups, one.sq.begin());
+        return one;
+    };
+
+    const int stride = router_stride(experts);
+    device_array d_gate(gate.size() * 2), d_x(x.size() * 4), d_norm(H * 4), d_up(up.size() * sizeof(nabi3_panel)), d_down(down.size() * sizeof(nabi3_panel));
+    device_array d_acts_up(in_up.acts.size() * sizeof(act)), d_acts_down(in_down.acts.size() * sizeof(act));
+    device_array d_logits((size_t)k * stride * 4), d_routes(k * sizeof(route)), d_arrived(k * 4), y_up(2 * k * d.inter * 4), y_down(k * H * 4);
+    to_device(d_gate.p, gate.data(), gate.size() * 2, stream), to_device(d_x.p, x.data(), x.size() * 4, stream), to_device(d_norm.p, norm.data(), H * 4, stream);
+    to_device(d_up.p, up.data(), up.size() * sizeof(nabi3_panel), stream), to_device(d_down.p, down.data(), down.size() * sizeof(nabi3_panel), stream);
+    to_device(d_acts_up.p, in_up.acts.data(), in_up.acts.size() * sizeof(act), stream);
+    to_device(d_acts_down.p, in_down.acts.data(), in_down.acts.size() * sizeof(act), stream);
+    const std::vector<int> zero(k);
+    to_device(d_arrived.p, zero.data(), k * 4, stream);
+    CU(cudaMemsetAsync(d_routes.p, 0, k * sizeof(route), stream)); /* a route that is not written is an error, not a crash */
+
+    job j_up = {}, j_down = {};
+    j_up.m[0].panels = (const nabi_panel *)d_up.p, j_up.groups = (int32_t)hidden_groups, j_up.outs = (int32_t)(2 * d.inter / NABI_ROWS);
+    j_up.inv_n = 1.0f / (float)H, j_up.eps = 1e-6f;
+    j_down.m[0].panels = (const nabi_panel *)d_down.p, j_down.groups = (int32_t)(top_k * inter_groups), j_down.outs = (int32_t)(H / NABI_ROWS);
+    buffers b = {};
+    b.route_logits = (float *)d_logits.p, b.routed = (int *)d_arrived.p, b.routes = (route *)d_routes.p;
+    launch_router(make_router(d, b, j_up, (const uint16_t *)d_gate.p, (const float *)d_x.p, (const float *)d_norm.p, k), stream);
+    launch_moe<MOE_UP, NO_ACT>(DTYPE3, make_moe(d, j_up, b.routes, (float *)y_up.p, k, WIDE, false), (const act *)d_acts_up.p, stream, {}, sm61);
+    launch_moe<MOE_DOWN, NO_ACT>(DTYPE3, make_moe(d, j_down, b.routes, (float *)y_down.p, k, WIDE, true), (const act *)d_acts_down.p, stream, {}, sm61);
+    CU(cudaGetLastError());
+    std::vector<float> logits((size_t)k * stride), got_up(2 * k * d.inter), got_down(k * H);
+    std::vector<route> routes(k);
+    CU(cudaMemcpyAsync(logits.data(), d_logits.p, logits.size() * 4, cudaMemcpyDeviceToHost, stream));
+    CU(cudaMemcpyAsync(routes.data(), d_routes.p, k * sizeof(route), cudaMemcpyDeviceToHost, stream));
+    CU(cudaMemcpyAsync(got_up.data(), y_up.p, got_up.size() * 4, cudaMemcpyDeviceToHost, stream));
+    CU(cudaMemcpyAsync(got_down.data(), y_down.p, got_down.size() * 4, cudaMemcpyDeviceToHost, stream));
+    CU(cudaStreamSynchronize(stream));
+
+    for (int t = 0; t < k; t++) {
+        std::vector<float> want(experts);
+        for (int e = 0; e < experts; e++) {
+            float sum[32] = {}, sq[32] = {};
+            for (size_t i = 0; i < H; i++) {
+                const uint32_t u = (uint32_t)gate[e * H + i] << 16;
+                float w;
+                memcpy(&w, &u, 4);
+                const float v = x[t * H + i];
+                const size_t l = i / 4 % 32;
+                sum[l] = fmaf(v * norm[i], w, sum[l]), sq[l] = fmaf(v, v, sq[l]);
+            }
+            const float n = reduce32(sq);
+            want[e] = reduce32(sum) * (1.0f / sqrtf(fmaf(n, j_up.inv_n, j_up.eps)));
+        }
+        const bool nan = kind == 2 && t == k - 1;
+        res->outputs += experts;
+        for (int e = 0; e < experts; e++) res->bad += nan ? !std::isnan(logits[t * stride + e]) : memcmp(&want[e], &logits[t * stride + e], 4) != 0;
+        std::vector<uint32_t> order(experts);
+        for (int e = 0; e < experts; e++) order[e] = (uint32_t)e;
+        if (!nan) std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t c) { return want[a] > want[c]; });
+        double total = 0;
+        for (int s = 0; s < top_k; s++) total += exp((double)want[order[s]] - want[order[0]]);
+        for (int s = 0; s < top_k; s++) {
+            const double w = exp((double)want[order[s]] - want[order[0]]) / total;
+            res->routes++;
+            res->bad_routes += routes[t].id[s] != order[s] || (nan ? !std::isnan(routes[t].weight[s]) : !(fabs(routes[t].weight[s] - w) <= 1e-6));
+        }
+        /* The products, with the experts that the scalar code chose. */
+        const inputs one_up = token(in_up, t), one_down = token(in_down, t);
+        std::vector<nabi3_panel> joined; /* the chosen experts of DOWN as one matrix */
+        for (int s = 0; s < top_k; s++) {
+            const host_matrix m = {&up[order[s] * up_expert], hidden_groups, 2 * M / NABI_ROWS};
+            const reference ref = refer(m, one_up, j_up.inv_n, j_up.eps);
+            for (int half = 0; half < 2; half++)
+                res->bad += bit_diff(&got_up[((size_t)half * k + t) * d.inter + s * M], &ref.bits[half * M], M);
+            res->outputs += 2 * M;
+            joined.insert(joined.end(), &down[order[s] * down_expert], &down[order[s] * down_expert] + down_expert);
+        }
+        const host_matrix m = {joined.data(), top_k * inter_groups, H / NABI_ROWS};
+        res->bad += bit_diff(&got_down[t * H], refer(m, one_down, 0, 0).bits.data(), H), res->outputs += H;
+    }
+}
+
 int test() {
     std::vector<shape> shapes = {{1, {1}, false}, {3, {1, 1}, true}, {9, {2, 1, 1}, true}, {17, {3, 2}, false}};
 #ifndef NABI_3BIT_SMALL_TEST
@@ -709,11 +839,22 @@ int test() {
             fused_bad += fused_diff(k, SRC_RESIDUAL, widths[0], stream, &fused_bytes);
             fused_bad += fused_diff(k, SRC_SWIGLU, widths[1], stream, &fused_bytes);
         }
+    moe_result moe;
+    for (int sm61 = 0; sm61 < 2; sm61++) {
+        for (int kind = 0; kind < 3; kind++) {
+            test_moe(6, 3, 2, 1, 1 + kind, kind, sm61, stream, &moe);
+            test_moe(19, 8, 1, 2, 5, kind, sm61, stream, &moe);
+        }
+#ifndef NABI_3BIT_SMALL_TEST
+        for (int k : {1, 4, 32}) test_moe(128, 8, 16, 6, k, 0, sm61, stream, &moe); /* Qwen3-30B-A3B */
+#endif
+    }
     cudaStreamDestroy(stream);
-    const bool ok = !bad && !fused_bad && flips == 96 && caught == flips && peak == NABI3_DOT_MAX;
+    const bool ok = !moe.bad && !moe.bad_routes && !bad && !fused_bad && flips == 96 && caught == flips && peak == NABI3_DOT_MAX;
     printf("{\"ok\": %s, \"bits_per_weight\": %.3f, \"act_qmax\": %d, \"outputs\": %zu, \"mismatches\": %zu, \"fused_bytes\": %zu, \"fused_mismatches\": %zu, \"max_dot\": %d, \"flipped_bits\": %zu, "
-           "\"flipped_bits_caught\": %zu, \"gpu_vs_f64\": %.3g, \"plain_f32_vs_f64\": %.3g}\n",
-           ok ? "true" : "false", 8.0 * sizeof(nabi3_panel) / (NABI_ROWS * NABI_COLS), NABI3_QMAX, outputs, bad, fused_bytes, fused_bad, peak, flips, caught, worst, worst_f32);
+           "\"flipped_bits_caught\": %zu, \"gpu_vs_f64\": %.3g, \"plain_f32_vs_f64\": %.3g, \"moe_outputs\": %zu, \"moe_mismatches\": %zu, "
+           "\"moe_routes\": %zu, \"moe_route_errors\": %zu}\n",
+           ok ? "true" : "false", 8.0 * sizeof(nabi3_panel) / (NABI_ROWS * NABI_COLS), NABI3_QMAX, outputs, bad, fused_bytes, fused_bad, peak, flips, caught, worst, worst_f32, moe.outputs, moe.bad, moe.routes, moe.bad_routes);
     return ok ? 0 : 1;
 }
 
@@ -965,7 +1106,8 @@ int run_model(const options &o) {
     const double start = now();
     nabi_file *f = nabi_file_open(o.model, err, sizeof err);
     if (!f) DIE("%s", err);
-    const bool three = nabi_file_info(f)->version == NABI_FILE_VERSION_3BIT;
+    const bool three = nabi_file_has_3bit(nabi_file_info(f)), moe = nabi_file_info(f)->version == NABI_FILE_VERSION_MOE;
+    if (moe && o.parity) DIE("--parity compares the matrices of dense models only");
     if (three && (o.weights || o.cache)) DIE("%s holds 3-bit weights: --weights and --cache do not apply", o.model);
     const char *const weights = three ? "file" : o.weights ? o.weights : "transcode";
     const bool from_file = three || !strcmp(weights, "transcode");
@@ -1013,11 +1155,14 @@ int run_model(const options &o) {
                 printf(i || k > 1 ? ",\n  " : "\n  ");
                 time_steps(e, o.ctx[i], k, o.steps);
             }
-        printf("],\n \"weights_only\": [\n  ");
-        time_weights<1>(e);
-        printf(",\n  ");
-        time_weights<4>(e);
         printf("]");
+        if (!moe) { /* which experts to read is known only within a step */
+            printf(",\n \"weights_only\": [\n  ");
+            time_weights<1>(e);
+            printf(",\n  ");
+            time_weights<4>(e);
+            printf("]");
+        }
     }
     CU(cudaMemGetInfo(&free2, &total));
     printf(",\n \"device_used_after_load\": %zu, \"device_used_after_run\": %zu, \"device_total\": %zu}\n", total - free1, total - free2, total);

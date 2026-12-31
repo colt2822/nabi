@@ -18,8 +18,8 @@ a weight is zero exactly when the gamma of its row is zero. In the same way
     zero panel   all 32 gammas are 0; its product is always 0
     zero slice   every panel that reads one group of 128 input channels is a zero panel
 
-A version 3 file has 3-bit panels: scale * {-7,-5,-3,-1,+1,+3,+5,+7}, with one scale per row and 128 inputs
-(3.125 bits) or per 64 inputs (3.25 bits). Its report has eight levels. There a weight is zero when its own
+Version 3 and 4 files use 3-bit panels: scale * {-7,-5,-3,-1,+1,+3,+5,+7}, with one scale per row and 128 inputs
+(3.125 bits) or per 64 inputs (3.25 bits). Their reports have eight levels. There a weight is zero when its own
 scale is zero, and a zero row is one whose scales in the panel are all 0.
 
 CRC32 values are stored in the file and compared. They cover the tensor table and the tensors,
@@ -41,9 +41,9 @@ from array import array
 from collections import Counter
 
 import nabi_arch
-from nabi_format import (ALIGN, BF16, COLS, ENDIAN, ENTRY, F16, F32, HADAMARD, HEADER, MAGIC, CODES3, NO_QK_NORM, P3125, P3250,
-                         PANEL3, PANEL_BYTES, PANELS, Q4_0, Q8_0, ROWS, TIED_EMBED, VERSION, VERSION3, align, norms,
-                         projections, valid_v3_count)
+from nabi_format import (ALIGN, BF16, CODES3, COLS, ENDIAN, ENTRY, F16, F32, HADAMARD, HEADER, MAGIC, MOE_AT, MOE_FIELDS,
+                         MOE_HEADER, NO_QK_NORM, P3125, P3250, PANEL3, PANEL_BYTES, PANELS, Q4_0, Q8_0, ROWS, TIED_EMBED,
+                         VERSION, VERSION3, VERSION_MOE, align, norms, projections, routers, valid_v3_count)
 
 DTYPE_NAMES = {PANELS: "PANELS", P3125: "P3125", P3250: "P3250", F32: "F32", F16: "F16", BF16: "BF16", Q4_0: "Q4_0", Q8_0: "Q8_0"}
 FLOATS = {F32: (4, 0x7F800000), F16: (2, 0x7C00), BF16: (2, 0x7F80)}  # width, exponent mask
@@ -54,6 +54,7 @@ LEVELS3 = tuple(f"{v:+d}" for v in range(-7, 8, 2))
 MATRICES = {PANELS: PANEL_BYTES, **PANEL3}  # bytes per panel
 CHUNK_PANELS = 256
 READ = 1 << 20
+MAX_TOP_K, MAX_EXPERTS = 8, 65535  # NABI_MOE_TOP_K_MAX, NABI_MOE_EXPERTS_MAX
 CAP = 1 << 24  # largest dimension nabi_file_open() accepts
 HEADER_FIELDS = ("version header_bytes endian flags file_bytes toc_offset n_tensors tensor_bytes data_offset "
                  "n_layers hidden intermediate heads kv_heads head_dim vocab max_positions rms_eps rope_theta "
@@ -63,11 +64,15 @@ EMBED, HEAD = "model.embed_tokens.weight", "lm_head.weight"
 
 # ---- structure -------------------------------------------------------------------------------
 
+def has_3bit(h):
+    return h["version"] in (VERSION3, VERSION_MOE)
+
+
 def check_header(h, size):
     """Error messages for a header dict. The limits are those of nabi_file_open()."""
-    three = h["version"] == VERSION3
+    three, moe = has_3bit(h), h["version"] == VERSION_MOE
     panel_bytes = h["panel_bytes"] if three and h["panel_bytes"] in PANEL3.values() else PANEL3[P3125] if three else PANEL_BYTES
-    fixed = dict(version=VERSION3 if three else VERSION, header_bytes=HEADER.size, endian=ENDIAN, tensor_bytes=ENTRY.size,
+    fixed = dict(version=h["version"] if three else VERSION, header_bytes=HEADER.size, endian=ENDIAN, tensor_bytes=ENTRY.size,
                  toc_offset=HEADER.size, panel_rows=ROWS, panel_cols=COLS, panel_bytes=panel_bytes, align=ALIGN)
     out = [f"header: {k} is {h[k]}, want {v}" for k, v in fixed.items() if h[k] != v]
     if h["file_bytes"] != size:
@@ -76,7 +81,7 @@ def check_header(h, size):
     if h["data_offset"] % ALIGN or not end <= h["data_offset"] <= size:
         out.append(f"header: data_offset {h['data_offset']} is misaligned or outside [{end}, {size}]")
     if three and not valid_v3_count(h["n_layers"], h["n_tensors"], not h["flags"] & NO_QK_NORM):
-        out.append(f"header: invalid v3 tensor count {h['n_tensors']} for {h['n_layers']} layers")
+        out.append(f"header: invalid v{h['version']} tensor count {h['n_tensors']} for {h['n_layers']} layers")
     if not h["n_tensors"]:
         out.append("header: no tensors")
     dims = ("n_layers", "hidden", "intermediate", "heads", "kv_heads", "head_dim", "vocab")
@@ -89,6 +94,12 @@ def check_header(h, size):
         out.append(f"header: dimensions do not fit {ROWS}x{COLS} panels")
     if not 0 <= h["rms_eps"] < math.inf or not 0 < h["rope_theta"] < math.inf:
         out.append(f"header: bad rms_eps {h['rms_eps']} or rope_theta {h['rope_theta']}")
+    if moe:
+        n, top_k, inter = (h[k] for k in MOE_FIELDS)
+        if not 1 <= top_k <= min(n, MAX_TOP_K) or n > MAX_EXPERTS:
+            out.append(f"header: bad number of experts: {n}, {top_k} per token")
+        if not inter or inter % COLS or top_k * inter != h["intermediate"]:
+            out.append(f"header: bad expert size: {top_k} x {inter}, intermediate is {h['intermediate']}")
     return out
 
 
@@ -102,7 +113,7 @@ def check_entry(t, h, size):
         return out + [f"bad shape {rows}x{cols}"]
     if dtype in MATRICES:
         fits, want = rows % ROWS == 0 and cols % COLS == 0, rows * cols // (ROWS * COLS) * MATRICES[dtype]
-        if dtype in PANEL3 and (h["version"], h["panel_bytes"]) != (VERSION3, PANEL3[dtype]):
+        if dtype in PANEL3 and not (has_3bit(h) and h["panel_bytes"] == PANEL3[dtype]):
             out.append(f"{t['dtype']} does not match version {h['version']} with panels of {h['panel_bytes']} bytes")
     elif dtype in BLOCK_BYTES:
         fits, want = cols % 32 == 0, rows * (cols // 32) * BLOCK_BYTES[dtype]
@@ -125,12 +136,14 @@ def check_inventory(h, tensors):
     if count > len(tensors):  # also bounds the loop below
         return [f"{h['n_layers']} layers need {count} tensors, the table has {len(tensors)}"], []
     want = {}
-    panels = next((c for c, n in PANEL3.items() if n == h["panel_bytes"]), PANELS) if h["version"] == VERSION3 else PANELS
+    panels = next((c for c, n in PANEL3.items() if n == h["panel_bytes"]), PANELS) if has_3bit(h) else PANELS
     for i in range(h["n_layers"]):
         for part, n in norms(h, qk).items():
             want[f"model.layers.{i}.{part}.weight"] = ((F32,), 1, n)
         for part, shape in projections(h).items():
             want[f"model.layers.{i}.{part}.nabi_panels"] = ((panels,), *shape)
+        for part, shape in routers(h).items():
+            want[f"model.layers.{i}.{part}.weight"] = ((BF16,), *shape)
     table = (tuple(set(DTYPE_NAMES) - set(MATRICES)), h["vocab"], h["hidden"])
     optional = {"model.norm.weight": ((F32,), 1, h["hidden"]), EMBED: table, HEAD: table}
     names = {t["name"]: t for t in tensors}
@@ -485,16 +498,21 @@ def audit(f, size, report, data, sha, verify):
         errors.append(f"header is truncated to {len(head)} bytes")
         return
     h = report["header"] = dict(zip(HEADER_FIELDS, HEADER.unpack(head)[1:]))
+    moe = h["version"] == VERSION_MOE
+    if moe:
+        h.update(zip(MOE_FIELDS, MOE_HEADER.unpack_from(head, MOE_AT)))
     report["flags"] = [n for bit, n in ((HADAMARD, "hadamard"), (TIED_EMBED, "tied_embed"), (NO_QK_NORM, "no_qk_norm")) if h["flags"] & bit]
     header_errors = check_header(h, size)
     errors += header_errors
     if h["flags"] & ~(HADAMARD | TIED_EMBED | NO_QK_NORM):
         warnings.append(f"header: unknown flags {h['flags']:#x}")
-    if any(head[-132:]):
+    if moe and any(head[MOE_AT + MOE_HEADER.size:]):
+        errors.append("header: reserved bytes are not zero")  # nabi_file_open() refuses them in version 4
+    elif not moe and any(head[MOE_AT:]):
         warnings.append("header: reserved bytes are not zero")
-    if h["version"] not in (VERSION, VERSION3) or (h["endian"], h["header_bytes"], h["tensor_bytes"]) != (ENDIAN, HEADER.size, ENTRY.size):
+    if h["version"] not in (VERSION, VERSION3, VERSION_MOE) or (h["endian"], h["header_bytes"], h["tensor_bytes"]) != (ENDIAN, HEADER.size, ENTRY.size):
         return  # the table cannot be interpreted
-    report["format"] = dict(bits_per_weight=8 * h["panel_bytes"] / (ROWS * COLS), activation_max=127 if h["version"] == VERSION3 else 31)
+    report["format"] = dict(bits_per_weight=8 * h["panel_bytes"] / (ROWS * COLS), activation_max=127 if has_3bit(h) else 31)
     toc_end = HEADER.size + ENTRY.size * h["n_tensors"]
     if toc_end > size:
         errors.append(f"tensor table: {h['n_tensors']} entries do not fit the file")
@@ -547,7 +565,7 @@ def audit(f, size, report, data, sha, verify):
         return
 
     report["data_checked"] = len(readable) == len(tensors)
-    kind = PanelStats3 if h["version"] == VERSION3 else PanelStats
+    kind = PanelStats3 if has_3bit(h) else PanelStats
     layers, total = {}, kind()
     for t in readable:
         bad, stats = audit_tensor(f, t, sha, verify)
@@ -597,6 +615,8 @@ def to_ascii(r, per_tensor=False):
                 f"{h['n_tensors']} tensors, data at {h['data_offset']}",
                 "  " + ", ".join(f"{k} {h[k]}" for k in HEADER_FIELDS[9:15]),
                 "  " + ", ".join(f"{k} {h[k]}" for k in HEADER_FIELDS[15:19])]
+        if h.get("num_experts"):
+            out.append("  " + ", ".join(f"{k} {h[k]}" for k in MOE_FIELDS))
         if "format" in r:
             f = r["format"]
             out.append(f"  {f['bits_per_weight']:g} bits per weight, activations rounded to [-{f['activation_max']}, {f['activation_max']}]")
@@ -643,8 +663,8 @@ def to_ascii(r, per_tensor=False):
 
 
 def arch_main(argv):
-    ap = argparse.ArgumentParser(prog="nabi_inspect.py arch", description="Plan .nabi v3 memory usage")
-    ap.add_argument("source", nargs="?", help="profile, HF config.json, model directory or v3 file")
+    ap = argparse.ArgumentParser(prog="nabi_inspect.py arch", description="Plan .nabi v3 or v4 memory usage")
+    ap.add_argument("source", nargs="?", help="profile, HF config.json, model directory or v3/v4 file")
     ap.add_argument("--list", action="store_true", help="list built-in profiles")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--context", type=int, help="tokens per sequence (default up to 4096)")
@@ -665,8 +685,8 @@ def arch_main(argv):
             if report["errors"]:
                 ap.error("; ".join(report["errors"]))
             h = report["header"]
-            if h["version"] != VERSION3 or a.panel_bytes:
-                ap.error("expected a v3 file without a panel size override")
+            if not has_3bit(h) or a.panel_bytes:
+                ap.error("expected a v3 or v4 file without a panel size override")
             # Scaling and window policy cannot be recovered from a binary header.
             meta = dict(header=h, qk_norm=not h["flags"] & NO_QK_NORM, candidates=nabi_arch.matching_profiles(h),
                         cache_policy="full context (window unknown)")

@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-NaBi runs Qwen3-14B and Qwen3-32B with 3.25-bit weights, in C11 and CUDA. The 14B fits an 8 GB card and the 32B a 24 GB one.
+NaBi runs Qwen3-14B, Qwen3-32B and Qwen3-30B-A3B with 3.25-bit weights in C11 and CUDA. The 14B fits an 8 GB card and the 32B a 24 GB one.
 The native command-line program runs without Python. The server includes a chat page, an OpenAI-compatible API and an Ollama-compatible API subset. It needs only Python's standard library.
 
 | | Qwen3-14B | Qwen3-32B |
@@ -76,6 +76,19 @@ server's reply without measuring model performance.
 `run` and `serve` select CUDA when the GPU engine is built and the model fits, otherwise CPU. They default
 to a q8 KV cache and speculative decoding. Use `--backend cpu`, `--backend cuda` or `--no-spec` to override.
 Pass additional server settings after `--`, as in `./bin/nabi serve qwen3-14b -- --kv-budget-mb 960`.
+
+### Qwen3-30B-A3B
+
+The CPU and CUDA engines read [v4 mixture-of-experts files](docs/NABI_V4_SPEC.md). Each layer routes
+a token to 8 of 128 experts. All experts need to fit in memory. A 3.25-bit file is about 12.68 GB,
+and the full 40,960-position FP16 cache brings the CUDA engine to about 16.55 GB plus the CUDA context.
+Use a local file with its matching `tokenizer.json`. There is no public download alias yet.
+
+```bash
+python3 tools/nabi_inspect.py --verify /path/to/model.nabi
+./bin/nabi run /path/to/model.nabi "What is the capital of France?"
+./bin/nabi serve /path/to/model.nabi
+```
 
 ## Manual setup
 
@@ -292,7 +305,7 @@ make cuda-test    # GPU kernels against the C reference, no model needed
 | `tools/nabi_serve.py`, `tools/nabi_webui.py` | OpenAI and Ollama endpoints, built-in chat page |
 | `tools/nabi_inspect.py` | Check a file, or plan memory for a model |
 | `tools/nabi_gain.py` | Print local VRAM, speed, and RunPod downgrade savings (zero telemetry) |
-| `docs/NABI_V3_SPEC.md` | The file format |
+| `docs/NABI_V3_SPEC.md`, `docs/NABI_V4_SPEC.md` | Dense and mixture-of-experts file formats |
 
 ## License
 

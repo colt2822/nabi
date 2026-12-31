@@ -186,7 +186,13 @@ __global__ void embed_kernel(const uint8_t *__restrict__ rows, int k, int cols, 
 
 /* ---- source + Hadamard + rounding ---------------------------------------- */
 
-enum { SRC_RESIDUAL, SRC_ATTENTION, SRC_SWIGLU };
+enum { SRC_RESIDUAL, SRC_ATTENTION, SRC_SWIGLU, SRC_MOE };
+
+/* The experts of a token, best first. See nabi_moe_cuda_ops.cuh. */
+struct route {
+    uint32_t id[NABI_MOE_TOP_K_MAX];
+    float weight[NABI_MOE_TOP_K_MAX];
+};
 
 struct act_args {
     int32_t k, groups, variants; /* variants: 1, or one per matrix if the overlays differ */
@@ -207,6 +213,9 @@ struct act_args {
     /* SRC_SWIGLU */
     const float *gate_up;        /* [k][gate, up][cols] */
     int32_t stride = KMAX;       /* tokens per group in the output */
+    /* SRC_MOE: SRC_SWIGLU, and the scales times the weight of the expert that made the group */
+    const route *routes;         /* [k] */
+    int32_t slot_groups;         /* groups per expert */
 };
 
 /* One warp: group g of token t. */
@@ -292,6 +301,7 @@ __device__ __forceinline__ void act_group(const act_args &a, act *__restrict__ a
     if (lane == 0) {
         out->sum = sum;
         out->ax = zero ? (finite ? 1.0f : NAN) : scale;
+        if (SRC == SRC_MOE) out->ax *= a.routes[t].weight[g / a.slot_groups];
         out->sq = sq;
     }
 }

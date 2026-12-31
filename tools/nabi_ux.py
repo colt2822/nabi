@@ -46,8 +46,8 @@ MODELS = {
     "qwen3-32b": dict(name="Qwen3-32B, 3.25-bit", repo="colt2822/Qwen3-32B-NABI-3.25bit", tokenizer="Qwen/Qwen3-32B",
                       size="13.94 GB", size_gb=13.94, device_gb=12.83,
                       sha256="b44af15f7e4e76ca6057eae36c01142e408b68df491d17b418af4b43cbd1cfb2"),
-    "qwen3-30b-a3b": dict(name="Qwen3-30B-A3B, MoE", repo=None, tokenizer="Qwen/Qwen3-30B-A3B",
-                          size="12.68 GB", size_gb=12.68, device_gb=12.68, sha256=None),
+    "qwen3-30b-a3b": dict(name="Qwen3-30B-A3B, 3.25-bit MoE", repo=None, tokenizer="Qwen/Qwen3-30B-A3B",
+                          size="12.68 GB", size_gb=12.68, device_gb=12.76, sha256=None),
     "qwen4-35b-a3b": dict(name="Qwen4-35B-A3B, 2.25-bit MoE", repo=None, tokenizer=None,
                           size="11.2-15.0 GB", size_gb=15.0, device_gb=15.0, sha256=None),
 }
@@ -340,7 +340,10 @@ def resolve_model(what):
 
 
 def unpublished(alias):
-    return UxError(f"{alias} has no public download yet, and this version of the engine does not run MoE models.",
+    if alias == "qwen3-30b-a3b":
+        return UxError(f"{alias} has no public download yet.",
+                       "Use a local v4 file with `nabi run /path/to/model.nabi` and tokenizer.json beside it.")
+    return UxError(f"{alias} has no public download yet.",
                    f"Use one of: {', '.join(k for k in MODELS if MODELS[k]['repo'])}.")
 
 

@@ -319,7 +319,7 @@ class NabiBackend:
             return True
         e = self.engine
         history, self.history = self.history, None
-        width = 16 if e.info.version == 3 else 4
+        width = 16 if e.info.version in (nr.VERSION_3BIT, nr.VERSION_MOE) else 4
         i, n = 0, len(tokens)
         while i < n:
             if cancelled is not None and cancelled.is_set():
@@ -2182,6 +2182,8 @@ class Handler(BaseHTTPRequestHandler):
         b, started = self.server.backend, self.server.metrics.started
         about = getattr(b, "about", {})
         family = {"qwen3": "qwen3", "llama3": "llama", "mistral": "llama"}.get(b.chat_format, "nabi")
+        if about.get("shape", {}).get("expert_count"):
+            family = "qwen3moe"
         size, modified, count = about.get("size", 0), about.get("modified", started), about.get("parameters", 0)
         entry = {"modified_at": rfc3339(modified), "size": size,
                  "digest": hashlib.sha256(f"{b.model}\0{size}\0{modified}".encode("utf-8", "replace")).hexdigest(),
@@ -2382,13 +2384,19 @@ def describe(path, h):
     st = os.stat(path)
     dims = {k: getattr(h, k) for k in ("hidden", "intermediate", "heads", "kv_heads", "head_dim")}
     flags = getattr(h, "flags", 0)
+    experts = {}
+    if getattr(h, "version", None) == nr.VERSION_MOE:
+        dims.update({k: getattr(h, k) for k in fmt.MOE_FIELDS})
+        experts = {"expert_count": h.num_experts, "expert_used_count": h.num_experts_per_tok,
+                   "expert_feed_forward_length": h.moe_intermediate}
     layer = sum(rows * cols for rows, cols in fmt.projections(dims).values())
+    layer += sum(rows * cols for rows, cols in fmt.routers(dims).values())
     layer += sum(fmt.norms(dims, not flags & fmt.NO_QK_NORM).values())
     tables = h.vocab * h.hidden * (1 if flags & fmt.TIED_EMBED else 2)
     return {"size": st.st_size, "modified": st.st_mtime, "quantization": f"{nr.weight_bits(h):g}-bit",
             "parameters": h.n_layers * layer + tables + h.hidden,
             "shape": {"block_count": h.n_layers, "embedding_length": h.hidden, "feed_forward_length": h.intermediate,
-                      "attention.head_count": h.heads, "attention.head_count_kv": h.kv_heads}}
+                      "attention.head_count": h.heads, "attention.head_count_kv": h.kv_heads, **experts}}
 
 
 def batched(first, a, engine=lambda: None):
@@ -2439,7 +2447,7 @@ def parse_args(argv=None):
     ap.add_argument("--spec", action="store_true", help="speculative decoding by prompt lookup: the same replies, "
                                                         "faster where they repeat the conversation")
     ap.add_argument("--vram-target-gb", type=float,
-                    help="hard limit of --backend cuda, without the CUDA context; 0 is off (default 4.6, or 7.2 for a 3-bit file)")
+                    help="hard limit of --backend cuda, without the CUDA context; 0 is off (defaults: v1 4.6, v3 7.2, v4 MoE 17)")
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1; network access needs an API key")
     ap.add_argument("--port", type=int, default=8080, help="0 picks a free one")

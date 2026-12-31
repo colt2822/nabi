@@ -119,6 +119,9 @@ typedef struct {
     uint32_t max_positions;           /* the model's limit; 0 = none */
     uint64_t kv_budget_bytes, max_seq;
     uint32_t no_qk_norm;              /* nonzero: the file has NABI_FILE_NO_QK_NORM */
+    /* Mixture of experts, version 4; all 0 in a dense model. As in the file, intermediate is
+     * num_experts_per_tok * moe_intermediate. */
+    uint32_t num_experts, num_experts_per_tok, moe_intermediate;
 } nabi_run_shape;
 
 /* Exact sizes of what the engine stores, computed and not measured. `device` is what a card
@@ -131,6 +134,7 @@ typedef struct {
     uint64_t scratch;
     uint64_t device; /* all of the above, without embed if it is on the host */
     uint64_t host;   /* embed if it is on the host; excludes the evicted pages */
+    uint64_t routers; /* BF16 router matrices, part of device; 0 in a dense model */
 } nabi_run_memory;
 
 /* Needs no model file; nabi_run_open() uses the same computation. Returns 0, or -1 if the
@@ -240,7 +244,7 @@ enum { NABI_RUN_SPEC_K = 4 }; /* pending token plus up to three drafts */
 int nabi_run_rewind(nabi_run *r, uint64_t pos);
 
 /* Decode k tokens in one pass. logits is [k][vocab], or NULL to skip the head.
- * Version 3 (k <= 16) uses one k-wide 3-bit GEMM. Version 1 (k <= 4) fuses
+ * Versions 3 and 4 (k <= 16) use one k-wide 3-bit GEMM. Version 1 (k <= 4) fuses
  * up to NABI_KMAX positions per weight pass. k = 1 is nabi_run_step(). A KV hook or a
  * weight backend falls back to k sequential steps. */
 int nabi_run_step_k(nabi_run *r, const uint32_t *tokens, uint32_t k, float *logits);
@@ -265,7 +269,7 @@ int nabi_run_generate_spec(nabi_run *r, const uint32_t *prompt, size_t n_prompt,
                            nabi_run_on_token on_token, void *user, nabi_run_spec_stats *stats);
 
 /* NULL layers selects prompt lookup. Otherwise supply n_layers bytes, nonzero
- * for each block to run while drafting on native CPU v3. Verification always
+ * for each block to run while drafting on native CPU v3 or v4. Verification always
  * runs all blocks. accepted includes a matched EOS or callback stop token. */
 int nabi_run_generate_drafted(nabi_run *r, const uint32_t *prompt, size_t n_prompt, size_t max_new,
                                nabi_run_sampler *s, const uint32_t *eos, size_t n_eos,

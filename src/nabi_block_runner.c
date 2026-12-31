@@ -3,7 +3,8 @@
  *     h = x + O(attention(Q(n), K(n), V(n)))        n = input_layernorm(x)
  *     y = h + down(silu(gate(m)) * up(m))           m = post_attention_layernorm(h)
  *
- * Projections that share an input (q/k/v, gate/up) share its rotation and tables. */
+ * Projections that share an input (q/k/v, gate/up) share its rotation and tables. In a version 4 file the
+ * MLP is a mixture of experts, nabi3_moe_ffn(). */
 #include "nabi_block.h"
 #include "nabi_3bit_cpu.h"
 
@@ -48,7 +49,7 @@ static const char *check_header(const nabi_file_header *h, uint64_t size) {
     const uint32_t cap = 1u << 24; /* keeps every size product inside 64 bits */
     if (memcmp(h->magic, NABI_FILE_MAGIC, 8)) return "not a .nabi file";
     if (h->endian != NABI_FILE_ENDIAN) return "wrong byte order";
-    const int three = h->version == NABI_FILE_VERSION_3BIT;
+    const int three = nabi_file_has_3bit(h);
     if (h->version != NABI_FILE_VERSION && !three) return "unsupported version";
     if (h->flags & ~(uint32_t)NABI_FILE_FLAGS) return "unknown flags"; /* they may change the forward pass */
     if (h->header_bytes != sizeof *h || h->tensor_bytes != sizeof(nabi_file_tensor) ||
@@ -69,6 +70,16 @@ static const char *check_header(const nabi_file_header *h, uint64_t size) {
         h->kv_heads * h->head_dim % NABI_ROWS)
         return "dimensions do not fit 32x128 panels";
     if (!(h->rms_eps >= 0) || !(h->rope_theta > 0)) return "bad rms_eps or rope_theta";
+    if (h->version == NABI_FILE_VERSION_MOE) { /* other versions never defined these fields */
+        if (!h->num_experts || h->num_experts > NABI_MOE_EXPERTS_MAX || !h->num_experts_per_tok ||
+            h->num_experts_per_tok > NABI_MOE_TOP_K_MAX || h->num_experts_per_tok > h->num_experts)
+            return "bad number of experts";
+        if (!h->moe_intermediate || h->moe_intermediate % NABI_COLS ||
+            (uint64_t)h->num_experts_per_tok * h->moe_intermediate != h->intermediate)
+            return "bad expert size";
+        for (size_t i = 0; i < sizeof h->moe_reserved; i++)
+            if (h->moe_reserved[i]) return "reserved header bytes are not zero";
+    }
     return NULL;
 }
 
@@ -83,7 +94,7 @@ static const char *check_tensor(const nabi_file_header *h, const nabi_file_tenso
     case NABI_DTYPE_P3125:
     case NABI_DTYPE_P3250:
         panel = t->dtype == NABI_DTYPE_P3125 ? NABI_P3125_BYTES : NABI_P3250_BYTES;
-        if (h->version != NABI_FILE_VERSION_3BIT || h->panel_bytes != panel) return "3-bit panels do not match the header";
+        if (!nabi_file_has_3bit(h) || h->panel_bytes != panel) return "3-bit panels do not match the header";
         /* fall through */
     case NABI_DTYPE_PANELS:
         if (t->rows % NABI_ROWS || t->cols % NABI_COLS) return "shape does not fit panels";
@@ -513,7 +524,9 @@ struct nabi_block {
 
     const void *q, *k, *v, *o, *gate, *up, *down; /* into the mapped file */
     const float *norm_in, *norm_post, *norm_q, *norm_k; /* the last two are NULL without QK norms */
-    int three, scales; /* version 3: INT8 activations and 3-bit panels */
+    int three, scales; /* versions 3 and 4: INT8 activations and 3-bit panels */
+    nabi3_moe moe;     /* version 4, else experts = 0: replaces gate, up and down */
+    void *moe_scratch;
 
     void *arena; /* everything below */
     nabi_lut *lut;
@@ -673,6 +686,11 @@ long nabi_block_step(nabi_block *b, const float *x, float *y) {
     for (size_t i = 0; i < hidden; i++) b->h[i] = x[i] + b->n[i];
 
     rms_norm(b->h, b->norm_post, hidden, b->eps, b->n);
+    if (b->moe.experts) {
+        if (nabi3_moe_ffn(b->isa, &b->moe, b->n, 1, b->u, b->moe_scratch, b->trace_next, 1)) return -1;
+        for (size_t i = 0; i < hidden; i++) y[i] = b->h[i] + b->u[i];
+        return (long)b->pos++;
+    }
     load_input(b, b->n, hidden);
     project(b, b->gate, inter, hidden, b->g);
     project(b, b->up, inter, hidden, b->u);
@@ -717,12 +735,23 @@ static size_t place(nabi_block *b, uint8_t *base) {
     b->vv = take(base, &used, kv * f);
     b->att = take(base, &used, att * f);
     b->g = take(base, &used, b->inter * f);
-    b->u = take(base, &used, b->inter * f);
+    b->u = take(base, &used, (b->moe.experts && b->hidden > b->inter ? b->hidden : b->inter) * f);
+    b->moe_scratch = b->moe.experts ? take(base, &used, nabi3_moe_scratch(&b->moe, 1)) : NULL;
     b->score = take(base, &used, b->max_seq * f);
     b->ktmp = take(base, &used, d * f);
     b->k_cache = take(base, &used, b->max_seq * b->kv_heads * b->kv_row);
     b->v_cache = take(base, &used, b->max_seq * b->kv_heads * b->kv_row);
     return used;
+}
+
+static int find_moe(nabi_block *b, const nabi_file *f, unsigned layer, uint32_t panels, char *err, size_t len) {
+    const nabi_file_header *c = f->head;
+    const size_t E = c->num_experts, I = c->moe_intermediate, H = b->hidden;
+    b->moe = (nabi3_moe){.hidden = H, .inter = I, .experts = c->num_experts, .top_k = c->num_experts_per_tok,
+                         .scales = b->scales, .hadamard = b->hadamard};
+    return (b->moe.router = find(f, layer, "mlp.gate.weight", NABI_DTYPE_BF16, E, H, err, len)) &&
+           (b->moe.gate_up = find(f, layer, "mlp.experts.gate_up_proj.nabi_panels", panels, E * 2 * I, H, err, len)) &&
+           (b->moe.down = find(f, layer, "mlp.experts.down_proj.nabi_panels", panels, E * H, I, err, len));
 }
 
 nabi_block *nabi_block_new(const nabi_file *f, unsigned layer, size_t max_seq, nabi_isa isa,
@@ -750,7 +779,7 @@ nabi_block *nabi_block_new(const nabi_file *f, unsigned layer, size_t max_seq, n
     b->eps = (float)c->rms_eps;
     b->hadamard = (c->flags & NABI_FILE_HADAMARD) != 0;
     b->isa = isa;
-    b->three = c->version == NABI_FILE_VERSION_3BIT;
+    b->three = nabi_file_has_3bit(c);
     b->scales = nabi3_scales_of_bytes((int)c->panel_bytes);
     b->kv_fmt = b->head_dim % 32 == 0 && b->head_dim <= 512 ? 1 : 0;
     b->kv_row = b->kv_fmt ? nabi_q8_0_row_bytes(b->head_dim) : b->head_dim * sizeof(float);
@@ -771,12 +800,13 @@ nabi_block *nabi_block_new(const nabi_file *f, unsigned layer, size_t max_seq, n
                                           : NABI_DTYPE_PANELS;
 #define PANELS(field, part, rows, cols)                                                       \
     (b->field = find(f, layer, part ".nabi_panels", panel_dtype, rows, cols, err, err_len))
+#define DENSE() (PANELS(gate, "mlp.gate_proj", I, H) && PANELS(up, "mlp.up_proj", I, H) && PANELS(down, "mlp.down_proj", H, I))
 #define NORM(field, part, n)                                                                  \
     (b->field = find(f, layer, part ".weight", NABI_DTYPE_F32, 1, n, err, err_len))
     if (!(PANELS(q, "self_attn.q_proj", A, H) && PANELS(k, "self_attn.k_proj", K, H) &&
           PANELS(v, "self_attn.v_proj", K, H) && PANELS(o, "self_attn.o_proj", H, A) &&
-          PANELS(gate, "mlp.gate_proj", I, H) && PANELS(up, "mlp.up_proj", I, H) &&
-          PANELS(down, "mlp.down_proj", H, I) && NORM(norm_in, "input_layernorm", H) &&
+          (c->version == NABI_FILE_VERSION_MOE ? find_moe(b, f, layer, panel_dtype, err, err_len) : DENSE()) &&
+          NORM(norm_in, "input_layernorm", H) &&
           NORM(norm_post, "post_attention_layernorm", H) &&
           (c->flags & NABI_FILE_NO_QK_NORM ||
            (NORM(norm_q, "self_attn.q_norm", D) && NORM(norm_k, "self_attn.k_norm", D))))) {
@@ -784,6 +814,7 @@ nabi_block *nabi_block_new(const nabi_file *f, unsigned layer, size_t max_seq, n
         return NULL;
     }
 #undef PANELS
+#undef DENSE
 #undef NORM
 
     b->arena = aligned_alloc(64, place(b, NULL));

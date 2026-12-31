@@ -1,9 +1,9 @@
 /* libnabi_cuda.so: a whole Qwen3 NABI model on one GPU. See include/nabi_cuda_engine.h; the kernels
- * are in nabi_cuda_ops.cuh, and in nabi3_cuda_ops.cuh for 3-bit panels.
+ * are in nabi_cuda_ops.cuh, in nabi3_cuda_ops.cuh for 3-bit panels and in nabi_moe_cuda_ops.cuh for experts.
  *
  * All launches and copies go through one stream, so a copy into a page frame or an activation
  * buffer needs no fence against the kernels that used it before. */
-#include "nabi3_cuda_ops.cuh"
+#include "nabi_moe_cuda_ops.cuh"
 #include "nabi_rope.h"
 #include "nabi_tiered.h"
 
@@ -58,6 +58,7 @@ int blocks_for(size_t threads, int block) { return (int)((threads + block - 1) /
 
 struct dims {
     size_t layers, hidden, inter, heads, kv_heads, att, kv, vocab, widest;
+    size_t experts, top_k, expert_inter; /* 0 in a dense model; inter = top_k * expert_inter */
 };
 
 /* Sizes stick at 2^64 - 1 instead of wrapping, so that a sum too large to hold never looks small. */
@@ -85,6 +86,9 @@ struct buffers {
     /* for launch_weights_and_act(), NULL with 2-bit panels: */
     act *next_acts; /* written while acts is read */
     int *arrived;   /* [groups] blocks that are done with their part of the group; 0 between launches */
+    route *routes;       /* these three only with experts: [k] */
+    float *route_logits; /* [k][router_stride(experts)] */
+    int *routed;         /* [k] blocks of router_kernel that are done; 0 between launches */
     float *result; /* mass[frames], then the sketch vectors */
     sampled *picked;
 };
@@ -114,6 +118,9 @@ void place(arena &a, const dims &d, size_t frames, int track, int overlay, bool 
     b->acts = a.take<act>((overlay ? MATS : 1) * k * d.widest / NABI_COLS);
     b->next_acts = fused ? a.take<act>(KMAX * d.widest / NABI_COLS) : nullptr;
     b->arrived = fused ? a.take<int>(d.widest / NABI_COLS) : nullptr;
+    b->routes = d.experts ? a.take<route>(k) : nullptr;
+    b->route_logits = d.experts ? a.take<float>(k * router_stride((int)d.experts)) : nullptr;
+    b->routed = d.experts ? a.take<int>(k) : nullptr;
     b->logits = a.take<float>(KMAX * d.vocab);
     b->result = track ? a.take<float>(result_floats(d, frames, track)) : nullptr;
     b->picked = a.take<sampled>(KMAX);
@@ -129,6 +136,13 @@ int make_dims(const nabi_run_shape *s, dims *d) {
         s->hidden % NABI_COLS || s->intermediate % NABI_COLS || s->vocab % 32 ||
         (s->head_dtype != NABI_DTYPE_Q8_0 && !(s->head_dtype == 0 && s->embed_dtype == NABI_DTYPE_Q8_0)))
         return -1;
+    d->experts = s->num_experts, d->top_k = s->num_experts_per_tok, d->expert_inter = s->moe_intermediate;
+    if (d->experts || d->top_k || d->expert_inter) {
+        /* Ranking the logits takes experts^2 steps, which is nothing for 128 and much for 65,535. */
+        if (!d->experts || d->experts > 1024 || !d->top_k || d->top_k > NABI_MOE_TOP_K_MAX || d->top_k > d->experts ||
+            !d->expert_inter || d->expert_inter % NABI_COLS || (uint64_t)d->top_k * d->expert_inter != s->intermediate)
+            return -1;
+    }
     d->layers = s->n_layers, d->hidden = s->hidden, d->inter = s->intermediate;
     d->heads = s->heads, d->kv_heads = s->kv_heads, d->vocab = s->vocab;
     d->att = d->heads * DIM, d->kv = d->kv_heads * DIM;
@@ -155,7 +169,8 @@ uint64_t panel_bytes(uint32_t dtype) {
     default: return 0;
     }
 }
-uint64_t default_budget(uint32_t panels) {
+uint64_t default_budget(uint32_t panels, const dims &d) {
+    if (d.experts) return NABI_CUDA_DEFAULT_BUDGET_MOE;
     return panels == NABI_DTYPE_PANELS ? NABI_CUDA_DEFAULT_BUDGET : NABI_CUDA_DEFAULT_BUDGET_3BIT;
 }
 
@@ -334,6 +349,8 @@ struct overlay_file {
 struct layer {
     job qkv, o, gate_up, down;
     const float *norm[N_NORM];
+    const uint16_t *router; /* NULL in a dense layer. Otherwise m[0].panels of gate_up and down are banks of
+                             * experts, and the sizes of these two jobs are those of the chosen ones */
 };
 
 struct page_slot {
@@ -508,6 +525,45 @@ void launch_weights_and_act(uint32_t panels, const job &j, const gemv_args &g, c
     else launch_best<2, KT, OUT_PLAIN, SRC>(j, g, acts, stream, then, sm61);
 }
 
+void launch_router(const router_args &r, cudaStream_t stream) {
+    const int blocks = r.k * blocks_for(r.experts, BLOCK / 32);
+    router_kernel<<<blocks, BLOCK, 0, stream>>>(r);
+}
+template <int SCALES, int PART, int WARPS, int PANELS, int NEXT>
+void launch_moe_split(const moe_args &m, const act *acts, cudaStream_t stream, const then_act &then) {
+    const int blocks = m.k * (m.outs / PANELS), threads = 32 * WARPS * PANELS;
+    moe_kernel<SCALES, PART, WARPS, PANELS, NEXT><<<blocks, threads, 0, stream>>>(m, acts, then);
+}
+/* Eight experts of Qwen3-30B-A3B have 384 output panels for gate and up and 64 for down. The shapes of a block
+ * are those of launch_best() for matrices of about these sizes; they have not been measured with experts. */
+template <int SCALES, int PART, int NEXT>
+void launch_moe_best(const moe_args &m, const act *acts, cudaStream_t stream, const then_act &then, bool sm61) {
+    if constexpr (PART == MOE_UP)
+        if (!sm61) return launch_moe_split<SCALES, PART, 1, 4, NEXT>(m, acts, stream, then);
+    launch_moe_split<SCALES, PART, FEW_WARPS, 1, NEXT>(m, acts, stream, then);
+}
+template <int PART, int NEXT>
+void launch_moe(uint32_t panels, const moe_args &m, const act *acts, cudaStream_t stream, const then_act &then, bool sm61) {
+    if (panels == NABI_DTYPE_P3125) launch_moe_best<1, PART, NEXT>(m, acts, stream, then, sm61);
+    else launch_moe_best<2, PART, NEXT>(m, acts, stream, then, sm61);
+}
+/* What both parts of a layer share; j is its gate_up or its down. */
+moe_args make_moe(const dims &d, const job &j, const route *routes, float *y, int k, int stride, bool down) {
+    moe_args m = {};
+    m.bank = j.m[0].panels, m.routes = routes, m.y = y, m.k = k, m.stride = stride, m.groups = j.groups, m.outs = j.outs;
+    m.top_k = (int32_t)d.top_k, m.inv_n = j.inv_n, m.eps = j.eps;
+    m.expert_groups = (int32_t)((down ? d.expert_inter : d.hidden) / NABI_COLS);
+    m.expert_outs = (int32_t)((down ? d.hidden : 2 * d.expert_inter) / NABI_ROWS);
+    return m;
+}
+router_args make_router(const dims &d, const buffers &b, const job &j, const uint16_t *router, const float *x, const float *weight, int k) {
+    router_args r = {};
+    r.router = router, r.x = x, r.weight = weight, r.inv_n = j.inv_n, r.eps = j.eps, r.k = k, r.groups = j.groups;
+    r.experts = (int32_t)d.experts, r.top_k = (int32_t)d.top_k;
+    r.stride = router_stride(r.experts), r.logits = b.route_logits, r.arrived = b.routed, r.routes = b.routes;
+    return r;
+}
+
 template <int KT>
 void launch_head(const uint4 *code, const uint16_t *scale, const float *x, int hidden, int vocab, float *logits, cudaStream_t stream) {
     const int blocks = blocks_for(vocab, BLOCK);
@@ -552,6 +608,8 @@ void launch_step(nabi_cuda *e, size_t seen, size_t pages, bool head) {
             std::swap(x, spare);
         } else if (source == SRC_ATTENTION) {
             launch_act<SRC_ATTENTION>(a, acts, stream);
+        } else if (source == SRC_MOE) {
+            launch_act<SRC_MOE>(a, acts, stream);
         } else {
             launch_act<SRC_SWIGLU>(a, acts, stream);
         }
@@ -588,6 +646,30 @@ void launch_step(nabi_cuda *e, size_t seen, size_t pages, bool head) {
         }
         std::swap(acts, next_acts);
     };
+    /* The same for the experts. Several tokens have separate blocks, which the counters do not tell apart. */
+    auto experts = [&](const job &j, float *y, const job *next, int source) {
+        const moe_args m = make_moe(d, j, b.routes, y, KT, KMAX, source != SRC_MOE);
+        const bool fused = KT == 1 && next;
+        if (next) prepare(*next);
+        const then_act then = {a, next_acts, b.arrived};
+        if (source == SRC_MOE) {
+            if (!fused) launch_moe<MOE_UP, NO_ACT>(e->panels, m, acts, stream, {}, e->sm61);
+            else launch_moe<MOE_UP, SRC_MOE>(e->panels, m, acts, stream, then, e->sm61);
+        } else if (!fused) {
+            launch_moe<MOE_DOWN, NO_ACT>(e->panels, m, acts, stream, {}, e->sm61);
+        } else {
+            then_act residual = then;
+            residual.next.in = x, residual.next.out = spare;
+            launch_moe<MOE_DOWN, SRC_RESIDUAL>(e->panels, m, acts, stream, residual, e->sm61);
+            std::swap(x, spare);
+        }
+        if (fused) std::swap(acts, next_acts);
+        else if (next) feed(*next, source);
+    };
+    if (d.experts) {
+        cudaMemsetAsync(b.routed, 0, KT * sizeof(int), stream);
+        a.routes = b.routes, a.slot_groups = (int32_t)(d.expert_inter / NABI_COLS);
+    }
 
     a.weight = e->layers[0].norm[NORM_IN];
     feed(e->layers[0].qkv, SRC_RESIDUAL);
@@ -609,6 +691,13 @@ void launch_step(nabi_cuda *e, size_t seen, size_t pages, bool head) {
         feed(w.o, SRC_ATTENTION);
         a.weight = w.norm[NORM_POST];
         product(w.o, b.n, &w.gate_up, SRC_RESIDUAL);
+        if (w.router) {
+            launch_router(make_router(d, b, w.gate_up, w.router, x, w.norm[NORM_POST], KT), stream);
+            experts(w.gate_up, b.gate_up, &w.down, SRC_MOE);
+            if (next) a.weight = next->norm[NORM_IN];
+            experts(w.down, b.n, next ? &next->qkv : nullptr, SRC_RESIDUAL);
+            continue;
+        }
         product(w.gate_up, b.gate_up, &w.down, SRC_SWIGLU);
         if (next) a.weight = next->norm[NORM_IN];
         product(w.down, b.n, next ? &next->qkv : nullptr, SRC_RESIDUAL);
@@ -688,6 +777,10 @@ void launch_wide_step(nabi_cuda *e, size_t seen, size_t pages) {
         launch_act<SRC_RESIDUAL>(a, b.acts, stream);
         std::swap(x, spare);
     };
+    if (d.experts) {
+        cudaMemsetAsync(b.routed, 0, KT * sizeof(int), stream);
+        a.routes = b.routes, a.slot_groups = (int32_t)(d.expert_inter / NABI_COLS);
+    }
     for (size_t l = 0; l < d.layers; l++) {
         const layer &w = e->layers[l];
         residual(w.qkv, w.norm[NORM_IN]);
@@ -708,6 +801,16 @@ void launch_wide_step(nabi_cuda *e, size_t seen, size_t pages) {
         a.k = KT;
         product(w.o, b.n);
         residual(w.gate_up, w.norm[NORM_POST]);
+        if (w.router) {
+            launch_router(make_router(d, b, w.gate_up, w.router, x, w.norm[NORM_POST], KT), stream);
+            const moe_args up = make_moe(d, w.gate_up, b.routes, b.gate_up, KT, WIDE, false);
+            launch_moe<MOE_UP, NO_ACT>(e->panels, up, b.acts, stream, {}, e->sm61);
+            a.groups = w.down.groups;
+            launch_act<SRC_MOE>(a, b.acts, stream);
+            const moe_args down = make_moe(d, w.down, b.routes, b.n, KT, WIDE, true);
+            launch_moe<MOE_DOWN, NO_ACT>(e->panels, down, b.acts, stream, {}, e->sm61);
+            continue;
+        }
         product(w.gate_up, b.gate_up);
         a.groups = w.down.groups;
         launch_act<SRC_SWIGLU>(a, b.acts, stream);
@@ -818,6 +921,27 @@ int load_weights(nabi_cuda *e, arena &a, uploader *up, char *err, size_t len) {
         return masked ? put(mask.data(), mask.size() * 4, (uint8_t **)&j->mask) : 0;
     };
 
+    /* All experts of a layer; the job has the sizes of the chosen ones. */
+    auto make_bank = [&](const std::string &name, size_t rows, size_t cols, size_t groups, size_t outs, int mats, job *j) {
+        const nabi_file_tensor *t = find(f, name + ".nabi_panels", e->panels, d.experts * rows, cols, err, len);
+        memset(j, 0, sizeof *j);
+        if (!t || put(nabi_file_data(f, t), t->bytes, (uint8_t **)&j->m[0].panels)) return -1;
+        j->mats = mats, j->groups = (int32_t)groups, j->outs = (int32_t)outs;
+        j->eps = e->eps;
+        for (int i = 0; i < mats; i++) j->m[i].outs = (int32_t)outs / mats;
+        return 0;
+    };
+    auto make_experts = [&](const std::string &prefix, layer *w) {
+        const size_t M = d.expert_inter;
+        const nabi_file_tensor *t = find(f, prefix + "mlp.gate.weight", NABI_DTYPE_BF16, d.experts, H, err, len);
+        if (!t || put(nabi_file_data(f, t), t->bytes, (uint8_t **)&w->router) ||
+            make_bank(prefix + "mlp.experts.gate_up_proj", 2 * M, H, H / NABI_COLS, 2 * I / NABI_ROWS, 2, &w->gate_up) ||
+            make_bank(prefix + "mlp.experts.down_proj", H, M, I / NABI_COLS, H / NABI_ROWS, 1, &w->down))
+            return -1;
+        w->gate_up.inv_n = 1.0f / (float)H;
+        return 0;
+    };
+
     e->layers.resize(d.layers);
     for (size_t l = 0; l < d.layers; l++) {
         layer &w = e->layers[l];
@@ -827,8 +951,10 @@ int load_weights(nabi_cuda *e, arena &a, uploader *up, char *err, size_t len) {
             if (!qk_norm && (i == NORM_Q || i == NORM_K)) continue;
             if (norm(prefix + norms[i] + ".weight", norm_len[i], &w.norm[i])) return -1;
         }
-        if (make_job(prefix, Q, 3, true, &w.qkv) || make_job(prefix, O, 1, false, &w.o) ||
-            make_job(prefix, GATE, 2, true, &w.gate_up) || make_job(prefix, DOWN, 1, false, &w.down))
+        w.router = nullptr;
+        if (make_job(prefix, Q, 3, true, &w.qkv) || make_job(prefix, O, 1, false, &w.o)) return -1;
+        if (d.experts ? make_experts(prefix, &w)
+                      : make_job(prefix, GATE, 2, true, &w.gate_up) || make_job(prefix, DOWN, 1, false, &w.down))
             return -1;
     }
     if (norm("model.norm.weight", H, (const float **)&e->final_norm)) return -1;
@@ -862,6 +988,10 @@ int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len)
     shape.embed_dtype = embed->dtype, shape.head_dtype = head->dtype, shape.max_seq = o->max_seq;
     shape.max_positions = h->max_positions;
     shape.no_qk_norm = (h->flags & NABI_FILE_NO_QK_NORM) != 0;
+    if (h->version == NABI_FILE_VERSION_MOE) {
+        shape.num_experts = h->num_experts, shape.num_experts_per_tok = h->num_experts_per_tok;
+        shape.moe_intermediate = h->moe_intermediate;
+    }
     if (o->kv_quant > NABI_CUDA_KV_Q4) {
         set_error(err, len, "kv_quant = %u is not 0 (F16), 1 (Q8_0) or 2 (Q4_0)", o->kv_quant);
         return -1;
@@ -874,7 +1004,7 @@ int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len)
     if (o->prefill_k) e->prefill_k = o->prefill_k;
     shape.kv_dtype = e->kv_quant == NABI_CUDA_KV_Q4 ? NABI_DTYPE_Q4_0 : e->kv_quant ? NABI_DTYPE_Q8_0 : NABI_DTYPE_F16;
     if (make_dims(&shape, &e->d)) {
-        set_error(err, len, "unsupported dimensions: head_dim must be 128, and heads per key head 1, 2, 4, 5 or 8");
+        set_error(err, len, "unsupported dimensions: head_dim must be 128, heads per key head 1, 2, 4, 5 or 8, and experts at most 1024");
         return -1;
     }
     if (o->sketch_layer >= h->n_layers) {
@@ -908,8 +1038,8 @@ int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len)
         set_error(err, len, "max_seq is above the %u positions of the model or the page table", h->max_positions);
         return -1;
     }
-    const uint64_t overlay_bytes = weights.used - bare.panels - bare.norms;
-    const uint64_t budget = o->vram_budget ? o->vram_budget : default_budget(e->panels);
+    const uint64_t overlay_bytes = weights.used - bare.panels - bare.norms - bare.routers;
+    const uint64_t budget = o->vram_budget ? o->vram_budget : default_budget(e->panels, e->d);
     if (nabi_cuda_plan_panels(&shape, e->panels, budget, overlay_bytes, e->track, &e->mem)) {
         set_error(err, len, "the model does not fit in %llu bytes with one KV page", (unsigned long long)budget);
         return -1;
@@ -1185,10 +1315,16 @@ int nabi_cuda_plan_panels(const nabi_run_shape *s, uint32_t panels, uint64_t bud
     dims d;
     nabi_cuda_vram m = {};
     if (!panel_bytes(panels) || make_dims(s, &d)) return -1;
-    if (!budget) budget = default_budget(panels);
+    if (!budget) budget = default_budget(panels, d);
     /* Every array starts on a 256-byte boundary, hence the padded sizes. */
-    const size_t shapes[N_PROJ][2] = {{d.att, d.hidden}, {d.kv, d.hidden}, {d.kv, d.hidden}, {d.hidden, d.att},
-                                      {d.inter, d.hidden}, {d.inter, d.hidden}, {d.hidden, d.inter}};
+    if (d.experts && panels == NABI_DTYPE_PANELS) return -1;
+    size_t shapes[N_PROJ][2] = {{d.att, d.hidden}, {d.kv, d.hidden}, {d.kv, d.hidden}, {d.hidden, d.att},
+                                {d.inter, d.hidden}, {d.inter, d.hidden}, {d.hidden, d.inter}};
+    if (d.experts) { /* two banks */
+        shapes[GATE][0] = 2 * d.experts * d.expert_inter, shapes[UP][0] = 0;
+        shapes[DOWN][0] = d.experts * d.hidden, shapes[DOWN][1] = d.expert_inter;
+    }
+    m.routers = d.layers * pad256((uint64_t)d.experts * d.hidden * 2);
     for (const auto &p : shapes) m.panels += d.layers * pad256((uint64_t)p[0] * p[1] / NABI_WEIGHTS * panel_bytes(panels));
     m.norms = d.layers * (2 * pad256(d.hidden * 4) + (s->no_qk_norm ? 0 : 2 * pad256(DIM * 4))) + pad256(d.hidden * 4);
     m.head = pad256((uint64_t)d.vocab * d.hidden) + pad256((uint64_t)d.vocab * (d.hidden / 32) * 2);
@@ -1200,7 +1336,7 @@ int nabi_cuda_plan_panels(const nabi_run_shape *s, uint32_t panels, uint64_t bud
     m.embed_host = s->head_dtype ? row_bytes(s->embed_dtype, d.hidden) * d.vocab : 0;
 
     /* make_dims() bounds every product here; only the overlay and the budget can be any number. */
-    const uint64_t weights = sat_add(sat_add(sat_add(m.panels, m.norms), m.head), m.overlay);
+    const uint64_t weights = sat_add(sat_add(sat_add(sat_add(m.panels, m.routers), m.norms), m.head), m.overlay);
     uint64_t want = NABI_KV_MAX_PAGES;
     const uint64_t limit = s->max_positions ? s->max_positions : want * PAGE;
     if (s->max_seq > want * PAGE || s->max_seq > limit) return -1;
@@ -1845,6 +1981,10 @@ int backend_project(void *ctx, const nabi_run_matrix *m, int n, const int8_t *co
 
 int backend_start(backend *b, const nabi_file *f, char *err, size_t len) {
     const nabi_file_header *h = nabi_file_info(f);
+    if (nabi_file_has_3bit(h)) {
+        set_error(err, len, "the weight backend runs 2.125-bit panels only");
+        return -1;
+    }
     /* The table follows the header in the mapped file. */
     const nabi_file_tensor *toc = (const nabi_file_tensor *)((const uint8_t *)h + h->toc_offset);
     const size_t widest = std::max(std::max<size_t>(h->hidden, h->intermediate), (size_t)h->heads * h->head_dim);
