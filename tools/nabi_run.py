@@ -212,6 +212,10 @@ def as_dict(s):
 
 def compile_library(name, sources, flags, depends=()):
     """Shared library in the cache directory, rebuilt when a source or a flag changes."""
+    # The binary distribution has no source tree. Its libraries use a relative
+    # RUNPATH, unlike the compiler cache which is tied to one build directory.
+    if name.startswith("libnabi_") and (ROOT / "RELEASE").is_file():
+        return ROOT / "build" / f"{name}.so"
     h = hashlib.sha256(repr([str(s) for s in sources] + flags).encode())
     for p in [*sources, *depends]:
         h.update(Path(p).read_bytes())
@@ -240,7 +244,7 @@ def block_library():
     sources = [src / "nabi_block_runner.c", src / "nabi_3bit_cpu.c", src / "nabi_kernel.c"]
     headers = [inc / "nabi_block.h", inc / "nabi_3bit_cpu.h", inc / "nabi.h"]
     built = ROOT / "build" / "libnabi_block.so"
-    if built.exists() and built.stat().st_mtime >= max(p.stat().st_mtime for p in sources + headers):
+    if built.exists() and src.is_dir() and built.stat().st_mtime >= max(p.stat().st_mtime for p in sources + headers):
         return built
     flags = ["-D_GNU_SOURCE", f"-I{inc}", "-pthread", "-lm"]
     if os.uname().machine == "x86_64":

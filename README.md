@@ -35,6 +35,34 @@ The RTX 3060 Ti ran at 59.7 tok/s during power measurements. The other decode sp
 
 ## Quickstart
 
+### Install a Linux x86-64 release
+
+Keep the trusted `install.sh`, `SHA256SUMS` and chosen `.tar.gz` together. From that directory run
+`./install.sh` for CPU or `./install.sh --cuda` for a CUDA bundle. The installer checks the archive
+before unpacking. It also works inside an already extracted release. No network, compiler, toolkit
+or root access is needed at install time.
+
+```bash
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+nabi doctor
+nabi bench --mock
+```
+
+The installer uses standard GNU/Linux tools including `tar`, `gzip` and `sha256sum`.
+The launcher needs Python 3.10+, glibc, libgomp and zlib. The kernels select AVX2/FMA/F16C at
+runtime with a scalar fallback. CUDA bundles also need a compatible NVIDIA driver, GPU and
+OpenSSL runtime. Model weights and the optional `hf` downloader are separate. To try a release
+without installing, run `./bin/nabi` from its extracted directory. Keep `build/nabi` together
+with its sibling libraries for the native CLI.
+
+`--prefix DIR` changes the default `~/.local`. The installer creates
+`DIR/lib/nabi/<release>` and updates `DIR/bin/nabi`. Reinstalling the same bytes is safe.
+Use a fresh version name for changed files. To roll back, rerun the older installer. To uninstall,
+remove the launcher symlink and the corresponding release directory. Models stay in `~/.nabi`.
+
+### Build from source
+
 You need Linux on x86-64 with AVX2, FMA and F16C, a C compiler, make, zlib and Python 3.10 or newer. For a GPU, also a CUDA 12 toolkit and OpenSSL.
 
 One-line installer (clones, builds CPU or CUDA, and prints the quickstart):
@@ -55,7 +83,7 @@ git clone https://github.com/colt2822/nabi && cd nabi
 Try the chat page without weights or a GPU. From the repository root, run `./bin/nabi serve --mock` and open
 [http://127.0.0.1:8080/](http://127.0.0.1:8080/). Press Ctrl-C to stop. Mock replies are canned.
 
-For inference, build with `make -j2 nabi` (CPU) or `make -j2 nabi-cuda` (NVIDIA GPU). Install
+For inference from a checkout, build with `make -j2 nabi` (CPU) or `make -j2 nabi-cuda` (NVIDIA GPU). Install
 `huggingface_hub` for downloads with `pip install -U huggingface_hub`.
 
 | Command | What it does |
@@ -152,6 +180,9 @@ python3 tools/nabi_serve.py --nabi "$MODEL" --backend cuda --kv-quant q8 --spec 
 ```
 
 The API is at `http://127.0.0.1:8080/v1`. To try a client before you have a model, run `python3 tools/nabi_serve.py --mock --model-name nabi`.
+
+For persistent loopback endpoints, see the [systemd user service guide](deploy/README.md)
+for the RTX 3060 Ti on port 8081 and Tesla P40 on port 8082.
 
 **curl**
 
@@ -299,6 +330,60 @@ mounts are incompatible with PRO-KV. The first save or load on an engine also ha
 
 `--help` lists the rest.
 
+## Compare local inference servers
+
+Run the standard-library-only client from the checkout or an unpacked release.
+
+```bash
+# Offline, deterministic test of both streaming formats and receipt writers
+python3 tools/nabi_bench_compare.py --mock --out /tmp/example
+
+# Already-running servers on the same inference machine
+python3 tools/nabi_bench_compare.py --nabi-url http://127.0.0.1:8081 --nabi-model qwen3-14b \
+  --ollama-url http://127.0.0.1:11434 --ollama-model qwen3:14b \
+  --llama-url http://127.0.0.1:8080 --llama-model qwen3-14b \
+  --warmup 1 --runs 3 --max-tokens 128 --seed 42 --gpu 0 --out /tmp/comparison
+```
+
+Omit either peer's URL and model to skip it. Use the actual model tags and comparable weights,
+context and cache settings. Requests run serially with a rotating start order, the same user
+message, temperature zero and thinking disabled. The client uses OpenAI streaming chat for
+NaBi and llama.cpp, and Ollama's `/api/chat`. Set `NABI_API_KEY`, `NABI_PROKV_API_KEY`, `OLLAMA_API_KEY` or
+`LLAMA_CPP_API_KEY` only for the corresponding trusted endpoints.
+
+`comparison.json` includes the **full prompt**, request settings, counts, timings, output hashes
+and samples. `comparison.md` shows medians and peak VRAM. TTFT runs from request start to the
+first text or reasoning chunk. Decode tok/s divides the server's completion count minus one by
+the time between first and last text chunks. A single chunk cannot measure decode speed.
+Warmups can populate prompt caches. Use `--warmup 0` for first-request measurements.
+
+`--gpu` samples one local physical index or full GPU UUID with `nvidia-smi`. Keep other work off
+that card. Peak memory covers the request and mean watts cover decode, both for the entire board.
+Omit `--gpu` on CPU or a remote client. Unavailable measurements are `null` in JSON and dashes in
+Markdown. No estimates are substituted.
+
+If the models cannot share one card, run **one server at a time** and stop each before starting
+the next. Use the same client, prompt, GPU, token limit, seed, warmups and repeat count.
+
+```bash
+python3 tools/nabi_bench_compare.py --only nabi --nabi-model qwen3-14b --gpu 0 --out /tmp/nabi
+python3 tools/nabi_bench_compare.py --only ollama --ollama-model qwen3:14b --gpu 0 --out /tmp/ollama
+python3 tools/nabi_bench_compare.py --only llama.cpp --llama-model qwen3-14b --gpu 0 --out /tmp/llama
+python3 tools/nabi_bench_compare.py --merge /tmp/nabi.json /tmp/ollama.json /tmp/llama.json --out /tmp/comparison
+```
+
+The offline merge checks the controls, rejects known GPU UUID mismatches and retains source
+hashes and timestamps. The default ports are 8081, 11434 and 8080 respectively.
+
+For **PRO-KV**, pass `--prokv-json FILE` for each existing `nabi_prokv_longctx.json` or
+`nabi_prokv_cuda.json`. For separate runs add these files to the `--merge` command. The tool
+reports bit-exact prefill/restore ratios in a separate table.
+For a live comparison, `--prokv-url URL` requires a second NaBi endpoint configured with a matching
+PRO-KV vault on a build that supports it. Use the exact `--prompt-file` that matches its prefix.
+The client verifies uncached and cached token counts, model, prompt length and reply hash, then
+compares median TTFT. The operator must verify the vault type. Ordinary prompt reuse alone
+cannot identify PRO-KV.
+
 ## About the numbers
 
 - **Probes** are 26 short tasks with a checkable answer: 8 run the generated code and 18 compare an exact answer. This is a small test, not a general benchmark.
@@ -327,6 +412,21 @@ python3 tools/nabi_run.py --nabi model.nabi --chat --prompt 'Why is the sky blue
   another kind is refused, including the "tekken" files of newer Mistral models; give `--prompt` token ids, such as `1,2,3`, instead.
 - Tools, JSON-schema tool calls and thinking in `tools/nabi_serve.py` are for Qwen3's chat format only.
 - The GPU engine needs a `head_dim` of 128.
+
+## Build release archives
+
+On a Linux x86-64 builder with GCC, zlib development headers, Python 3.10+ and GNU utilities,
+run `scripts/build_release.sh`. The default version comes from Git. Use `--version v1.2.3` and
+`--out-dir DIR` to override the name and `dist/` destination. Build on the oldest glibc you
+intend to support. For repeat builds use the same toolchain, source and `SOURCE_DATE_EPOCH`
+(defaults to the last commit time).
+
+The builder writes `nabi-<version>-linux-x86_64-cpu.tar.gz`, `install.sh` and `SHA256SUMS`.
+To add a CUDA tarball, supply `--cuda-lib build/libnabi_cuda.so` from a matching `make cuda-engine`
+build. No CUDA library is picked up implicitly. Each archive is extracted under `/tmp` and
+checked with `doctor` and `bench --mock` on a Python-only PATH. These checks cover the CPU
+runtime. Validate CUDA inference separately on the intended cards. Verify all outputs with
+`(cd dist && sha256sum -c SHA256SUMS)`.
 
 ## Tests
 
