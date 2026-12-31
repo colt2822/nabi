@@ -37,8 +37,8 @@ slots only continue or rewind their own.
 
 --spec uses prompt lookup on the CPU or on CUDA. --draft-model FILE uses a second CUDA engine with the
 same token IDs. Both preserve target choices. Requests with a grammar or a penalty skip speculative
-verification. Single-slot CPU chat keeps up to four temporary prompt snapshots for 128-wide heads
-with FP16, Q8 or Q4 KV. Explicit vault paths and Bitrip-KV disable automatic snapshots.
+verification. Single-slot chat keeps up to four temporary prompt snapshots on CPU (128-wide heads with
+FP16, Q8 or Q4 KV) and on CUDA with --pro-kv. Explicit vault paths and KV tiering disable automatic snapshots.
 --kv-quant q8 and q4, and --kv-vault-save / --kv-vault-load, work on both backends.
 
 The /api/chat and /api/generate endpoints stream Ollama NDJSON unless "stream" is false. A name other
@@ -135,7 +135,7 @@ def common_encode(parts, special, encode_text):
 
 
 class ChatVault:
-    """Private, bounded snapshots for one CPU engine, owned by its decoding thread."""
+    """Private, bounded snapshots for one engine, owned by its decoding thread."""
 
     CAPACITY = 4
 
@@ -210,10 +210,15 @@ class NabiBackend:
         self.ready, self.ahead, self.held, self.generating = collections.deque(), 0, False, False
         self.draft = {"proposed": 0, "accepted": 0}
         self.save_at = None
+        self.pro_kv = bool(engine.options.pro_kv)
         self.chat_vault = None
-        if (self.kind == "cpu" and not (self.vault_load or self.vault_save or engine.options.kv_hook)
-                and engine.info.head_dim == 128 and engine.options.kv_dtype in (nr.F16, nr.Q8_0, nr.Q4_0)):
-            self.chat_vault = ChatVault()
+        if not (self.vault_load or self.vault_save) and engine.info.head_dim == 128:
+            if self.kind == "cpu":
+                automatic = not engine.options.kv_hook and engine.options.kv_dtype in (nr.F16, nr.Q8_0, nr.Q4_0)
+            else:
+                automatic = self.pro_kv and not (self.mount or engine.hot_tokens)
+            if automatic:
+                self.chat_vault = ChatVault()
         self.rows = (C.c_float * (4 * engine.info.vocab))()
 
     def sibling(self, engine):
@@ -257,7 +262,7 @@ class NabiBackend:
             C.memmove(self.logits, logits, C.sizeof(self.logits))
         self.held = False
 
-    def begin(self, ids, vault_at=None):
+    def begin(self, ids, vault_at=None, on_restore=None):
         self.drop_spec()
         self.generating = False
         self.save_at = len(ids) - 1 if self.vault_save else vault_at
@@ -269,14 +274,28 @@ class NabiBackend:
         self.reset_context()
         self.history, self.seen, self.stats = [], (0, 0), self.engine.stats()
         cached = 0
-        if self.kind == "cpu" and self.vault_load:
-            cached = self.engine.vault_load(self.vault_load, ids[:-1])
-        elif vault_at is not None:
-            cached = self.chat_vault.restore(self.engine, ids)
-            if cached >= vault_at:
+        if self.vault_load or vault_at is not None:
+            # A live continuation above (including a batch slot's prefix) does no vault lookup.
+            start = time.monotonic()
+            try:
+                if self.vault_load:
+                    cached = self.engine.vault_load(self.vault_load, ids[:-1])
+                else:
+                    cached = self.chat_vault.restore(self.engine, ids)
+            finally:
+                if on_restore:
+                    on_restore(cached, time.monotonic() - start)
+            if vault_at is not None and cached >= vault_at:
                 self.save_at = None
         self.history = list(ids[:cached])
         return cached
+
+    def save_prefix(self, history):
+        if self.vault_save:
+            self.engine.vault_save(self.vault_save)
+        else:
+            self.chat_vault.save(self.engine, history)
+        self.save_at = None
 
     def copy_prefix(self, source, n):
         source.drop_spec()
@@ -297,9 +316,8 @@ class NabiBackend:
             self.history = history
             history.append(token)
             return True
-        if self.kind == "cpu" and last and self.save_at is not None and len(history) == self.save_at:
-            e.vault_save(self.vault_save)
-            self.save_at = None
+        if len(history) == self.save_at:
+            self.save_prefix(history)
         full = e.check(e.lib.nabi_run_step(e.run, token, self.logits if last else None)) == nr.KV_FULL
         self.history = history
         if full:
@@ -324,12 +342,8 @@ class NabiBackend:
         while i < n:
             if cancelled is not None and cancelled.is_set():
                 break
-            if self.save_at is not None and len(history) == self.save_at:
-                if self.vault_save:
-                    e.vault_save(self.vault_save)
-                else:
-                    self.chat_vault.save(e, history)
-                self.save_at = None
+            if len(history) == self.save_at:
+                self.save_prefix(history)
             # End the chunk exactly at the snapshot boundary.
             end = n if self.save_at is None or self.save_at <= len(history) else min(n, i + (self.save_at - len(history)))
             k = min(width, end - i)
@@ -508,6 +522,7 @@ class CudaBackend(NabiBackend):
             self.host += draft.embed_host
 
     def reset_context(self):
+        self.waiting = []
         if not self.mount:
             return super().reset_context()
         if self.history is not None:
@@ -519,16 +534,9 @@ class CudaBackend(NabiBackend):
             if restored != self.prefix or self.engine.mount_room != self.context:
                 raise nr.RunError("mounted document length changed, restart server")
 
-    def begin(self, ids):
+    def begin(self, ids, vault_at=None, on_restore=None):
         self.drop_guess()
-        self.save_at = len(ids) - 1 if self.vault_save else None
-        cached = super().begin(ids)
-        if not cached:
-            self.waiting = []
-            if self.vault_load:
-                cached = self.engine.vault_load(self.vault_load, ids[:-1])
-                self.history = list(ids[:cached])
-        return cached
+        return super().begin(ids, vault_at, on_restore)
 
     def copy_prefix(self, source, n):
         """Only within this engine: the other one's pages could come over through a vault file at best."""
@@ -572,11 +580,12 @@ class CudaBackend(NabiBackend):
         if self.ahead:
             self.ahead -= 1
         else:
-            if len(self.waiting) >= self.engine.prefill_room() or last and self.waiting:
+            snapshot = len(self.history) == self.save_at
+            # The history includes queued tokens. Flush through the snapshot boundary first.
+            if len(self.waiting) >= self.engine.prefill_room() or self.waiting and (last or snapshot):
                 self.run()
-            if last and len(self.history) == self.save_at:
-                self.engine.vault_save(self.vault_save)
-                self.save_at = None
+            if snapshot:
+                self.save_prefix(self.history)
             self.waiting.append(token)
         self.history.append(token)
         pages = -(-(self.prefix + len(self.history)) // self.engine.PAGE_TOKENS)
@@ -746,6 +755,7 @@ class Slots:
         self.backends, first = backends, backends[0]
         self.tokens, self.eos, self.kind, self.model, self.encode = first.tokens, first.eos, first.kind, first.model, first.encode
         self.context, self.chat_format = min(b.context for b in backends), first.chat_format
+        self.pro_kv = getattr(first, "pro_kv", False)
 
     def total(self, name):
         return dict(sum((collections.Counter(getattr(b, name)) for b in self.backends), collections.Counter()))
@@ -1332,6 +1342,11 @@ class GpuProbe:
         self.latest, self.asked, self.busy = [], -math.inf, False
 
     def query(self, *args):
+        # nvidia-smi ignores CUDA_VISIBLE_DEVICES. Restrict both queries when the launcher
+        # selected a physical index in PCI order.
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        if os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID" and visible.isdecimal():
+            args = (*args, "--id=" + visible)
         p = subprocess.run([self.program, *args, "--format=csv,noheader,nounits"], capture_output=True, text=True,
                            timeout=5, check=True, stdin=subprocess.DEVNULL)
         return [[x.strip() for x in line.split(",")] for line in p.stdout.splitlines() if line.strip()]
@@ -1378,13 +1393,30 @@ def kv_tokens(backend, pages):
     return {"used": min(pages * page, capacity), "capacity": capacity}
 
 
+class Timings:
+    """Rolling quantiles and lifetime totals, protected by the enclosing Metrics lock."""
+
+    def __init__(self):
+        self.recent = collections.deque(maxlen=1024)
+        self.count, self.total = 0, 0.0
+
+    def add(self, seconds):
+        self.recent.append(seconds)
+        self.count += 1
+        self.total += seconds
+
+    def snapshot(self):
+        return {"p50": quantile(self.recent, 0.5), "p95": quantile(self.recent, 0.95),
+                "last": self.recent[-1] if self.recent else None, "count": self.count, "sum": self.total}
+
+
 class Metrics:
     def __init__(self):
         self.lock, self.started = threading.Lock(), time.time()
         self.requests = collections.Counter()  # by outcome
         self.prompt = self.cached = self.generated = 0
-        self.ttft = collections.deque(maxlen=1024)
-        self.ttft_sum = self.ttft_count = 0
+        self.ttft, self.restores = Timings(), Timings()
+        self.vault_lookups = 0
         self.stamps = collections.deque(maxlen=64)  # new tokens of the current or latest request
 
     def count(self, outcome):
@@ -1393,9 +1425,14 @@ class Metrics:
 
     def first_token(self, seconds):
         with self.lock:
-            self.ttft.append(seconds)
-            self.ttft_sum += seconds
-            self.ttft_count += 1
+            self.ttft.add(seconds)
+
+    def pro_kv_lookup(self, cached, seconds):
+        """Count every attempted lookup, but time only successful, nonempty restores."""
+        with self.lock:
+            self.vault_lookups += 1
+            if cached > 0:
+                self.restores.add(seconds)
 
     def snapshot(self, server):
         b, s = server.backend, server.scheduler
@@ -1403,7 +1440,7 @@ class Metrics:
         gpus = server.gpu.get() if server.gpu else []
         (depth, active), batch = s.load(), s.batch()  # may wait for a lock under which requests are counted
         with self.lock:
-            stamps, ttft = list(self.stamps), list(self.ttft)
+            stamps = list(self.stamps)
             pages, resident = b.pages()
             memory = b.memory()
             rss = 0
@@ -1413,9 +1450,10 @@ class Metrics:
                 pass
             return {
                 "tokens_per_second": (len(stamps) - 1) / (stamps[-1] - stamps[0]) if len(stamps) > 1 and stamps[-1] > stamps[0] else 0.0,
-                "ttft_seconds": {"p50": quantile(ttft, 0.5), "p95": quantile(ttft, 0.95),
-                                 "last": ttft[-1] if ttft else None, "count": self.ttft_count,
-                                 "sum": self.ttft_sum},
+                "ttft_seconds": self.ttft.snapshot(),
+                "pro_kv": {"enabled": getattr(b, "pro_kv", False), "lookups": self.vault_lookups,
+                           "hits": self.restores.count, "hit_rate": self.restores.count / max(1, self.vault_lookups),
+                           "restore_seconds": self.restores.snapshot()},
                 "requests": {k: self.requests[k] for k in ("completed", "cancelled", "failed", "rejected")},
                 "tokens": {"prompt": self.prompt, "prompt_cached": self.cached, "generated": self.generated},
                 "queue": {"depth": depth, "limit": s.limit, "active": active},
@@ -1444,6 +1482,9 @@ METRIC_HELP = [
     ("kv_page_evictions_total", "counter", "Pages moved out of the KV budget"),
     ("kv_page_prefetches_total", "counter", "Pages brought back"),
     ("kv_pages", "gauge", "Pages of the current sequence"),
+    ("pro_kv_lookups_total", "counter", "PRO-KV vault lookups, including misses and rejected loads"),
+    ("pro_kv_hits_total", "counter", "PRO-KV vault lookups that restored one or more tokens"),
+    ("pro_kv_hit_rate", "gauge", "Fraction of PRO-KV vault lookups that hit"),
     ("uptime_seconds", "gauge", "Seconds since the start"),
 ]
 
@@ -1471,17 +1512,21 @@ def prometheus(m):
         "memory_bytes": {f'{{kind="{k}"}}': v for k, v in m["memory_bytes"].items()},
         **{f"kv_page_{k}_total": {"": m["kv_pages"][k]} for k in ("hits", "evictions", "prefetches")},
         "kv_pages": {f'{{state="{k}"}}': m["kv_pages"][k] for k in ("written", "resident")},
+        "pro_kv_lookups_total": {"": m["pro_kv"]["lookups"]},
+        "pro_kv_hits_total": {"": m["pro_kv"]["hits"]},
+        "pro_kv_hit_rate": {"": m["pro_kv"]["hit_rate"]},
         "uptime_seconds": {"": m["uptime_seconds"]},
     }
     out = []
     for name, kind, text in METRIC_HELP:
         out += [f"# HELP nabi_{name} {text}", f"# TYPE nabi_{name} {kind}"]
         out += [f"nabi_{name}{labels} {value!r}" for labels, value in values[name].items()]
-    t = m["ttft_seconds"]
-    out += ["# HELP nabi_ttft_seconds From the arrival of a request to its first token, last 1024 requests",
-            "# TYPE nabi_ttft_seconds summary"]
-    out += [f'nabi_ttft_seconds{{quantile="{q}"}} {"NaN" if t[k] is None else repr(t[k])}' for q, k in (("0.5", "p50"), ("0.95", "p95"))]
-    out += [f"nabi_ttft_seconds_sum {t['sum']!r}", f"nabi_ttft_seconds_count {t['count']}"]
+    for name, t, help_text in (
+            ("nabi_ttft_seconds", m["ttft_seconds"], "From the arrival of a request to its first token, last 1024 requests"),
+            ("nabi_pro_kv_restore_seconds", m["pro_kv"]["restore_seconds"], "Successful PRO-KV vault restores, last 1024 hits")):
+        out += [f"# HELP {name} {help_text}", f"# TYPE {name} summary"]
+        out += [f'{name}{{quantile="{q}"}} {"NaN" if t[k] is None else repr(t[k])}' for q, k in (("0.5", "p50"), ("0.95", "p95"))]
+        out += [f"{name}_sum {t['sum']!r}", f"{name}_count {t['count']}"]
     for name, kind, text in BATCH_HELP if "batch" in m else ():
         out += [f"# HELP nabi_batch_{name} {text}", f"# TYPE nabi_batch_{name} {kind}", f"nabi_batch_{name} {m['batch'][name]!r}"]
     return "\n".join(out) + "\n"
@@ -1505,7 +1550,12 @@ class Decoding:
         """False if the job was cancelled."""
         b, m, job = self.backend, self.metrics, self.job
         job.begun = time.monotonic()
-        job.cached = b.begin(job.ids, vault_at=job.vault_at) if job.vault_at is not None else b.begin(job.ids)
+        options = {}
+        if job.vault_at is not None:
+            options["vault_at"] = job.vault_at
+        if getattr(b, "pro_kv", False):
+            options["on_restore"] = m.pro_kv_lookup
+        job.cached = b.begin(job.ids, **options)
         with m.lock:
             m.cached += job.cached
             m.prompt += job.cached

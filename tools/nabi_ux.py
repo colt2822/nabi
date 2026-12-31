@@ -78,9 +78,13 @@ def nvidia_smi(fields):
     exe = shutil.which("nvidia-smi") or shutil.which("nvidia-smi", path="/usr/lib/wsl/lib")
     if not exe:
         return None
+    args = [exe, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"]
+    # nvidia-smi ignores CUDA_VISIBLE_DEVICES. Honor a single pinned physical GPU during auto-tuning too.
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    if os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID" and visible.isdecimal():
+        args.append("--id=" + visible)
     try:
-        r = subprocess.run([exe, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=15)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode:

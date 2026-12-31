@@ -81,6 +81,15 @@ input[type=range], input[type=checkbox] { accent-color: var(--accent); }
   main { position: relative; }
   #connect { position: absolute; inset: 0; width: auto; border: 0; }
 }
+@media (max-width: 560px) {
+  #bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
+  #brand, .tile { min-width: 0; }
+  #actions { grid-area: 1 / 2; align-self: center; }
+  #connect-button { font-size: 13px; padding: 6px 8px; }
+  .tile { line-height: 1.3; overflow-wrap: anywhere; }
+  .value { font-size: 17px; }
+  .meter { max-width: 100%; }
+}
 """
 
 SCRIPT = r"""
@@ -208,6 +217,15 @@ function telemetry(m) {
   show("kv-note", count(kv.used) + " of " + count(kv.capacity) + " tokens");
   $("kv-fill").style.width = percent + "%";
   $("kv-meter").setAttribute("aria-valuenow", percent.toFixed(1));
+  const pro = m.pro_kv;
+  $("pro-kv-tile").hidden = !pro?.enabled;
+  if (pro?.enabled) {
+    const last = pro.restore_seconds.last;
+    show("pro-kv-restore", last !== null && last < 0.001 ? "<1 ms" : seconds(last));
+    show("pro-kv-note", pro.lookups
+      ? (100 * pro.hit_rate).toFixed(1) + "% hits · " + count(pro.hits) + "/" + count(pro.lookups)
+      : "no lookups yet");
+  }
   const memory = m.memory_bytes;
   show("memory", bytes(memory.vram || memory.ram || memory.process_rss));
   show("memory-note", memory.vram ? "VRAM, engine" : memory.ram ? "RAM, engine" : "RAM, process");
@@ -447,6 +465,9 @@ BODY = r"""
   <div class="tile"><div class="label">KV cache</div><div class="value" id="kv">–</div>
     <div class="meter" id="kv-meter" role="meter" aria-label="KV cache in use" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="kv-fill"></div></div>
     <div class="note" id="kv-note"></div></div>
+  <div class="tile" id="pro-kv-tile" hidden title="Last successful vault restore and hit rate since startup">
+    <div class="label">PRO-KV restore</div><div class="value" id="pro-kv-restore">–</div>
+    <div class="note" id="pro-kv-note"></div></div>
   <div class="tile"><div class="label">Memory</div><div class="value" id="memory">–</div><div class="note" id="memory-note"></div></div>
   <div class="tile" id="gpu-tile" hidden><div class="label" id="gpu-label">GPU</div><div class="value" id="gpu">–</div><div class="note" id="gpu-note"></div></div>
   <div id="actions"><button type="button" id="connect-button" aria-expanded="false" aria-controls="connect">Connect Your Tools</button></div>

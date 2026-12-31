@@ -114,6 +114,13 @@ class Doctor(Case):
                 with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES=visible):
                     self.assertEqual([g["index"] for g in ux.detect_gpus()], want)
 
+    def test_nvidia_smi_respects_pinned_device(self):
+        with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0", CUDA_DEVICE_ORDER="PCI_BUS_ID"), \
+                mock.patch("shutil.which", return_value="nvidia-smi"), \
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run:
+            ux.detect_gpus()
+        self.assertIn("--id=0", run.call_args.args[0])
+
 
 class Store(Case):
     def test_list(self):

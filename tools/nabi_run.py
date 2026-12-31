@@ -818,6 +818,9 @@ class CudaEngine(Engine):
             for i in range(0, self.pos, self.KMAX):
                 if not self.draft.decode(prefix[i:min(i + self.KMAX, self.pos)]):
                     raise RunError("draft KV cache is full")
+            if self.options.pro_kv:
+                # Include the draft context in PRO-KV restore latency.
+                self.draft.sync()
         return self.pos
 
     def _vault_function(self, name, *args):

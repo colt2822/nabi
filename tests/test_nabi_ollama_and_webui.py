@@ -346,6 +346,9 @@ class Existing(Http):
         self.assertGreater(m["kv_tokens"]["used"], 0)
         self.assertGreater(m["ttft_seconds"]["last"], 0)
         self.assertEqual(m["defaults"], {"temperature": 0.6, "thinking": True})
+        self.assertFalse(m["pro_kv"]["enabled"])
+        self.assertEqual(m["pro_kv"]["lookups"], 0)
+        self.assertIsNone(m["pro_kv"]["restore_seconds"]["last"])
         self.assertNotIn("gpu", m)  # only with the CUDA backend
         self.assertIn("nabi_tokens_per_second", self.call("GET", "/metrics")[1])
 
@@ -428,7 +431,8 @@ class Page(Http):
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(self.call("GET", "/ui")[1], text)
         for word in ("Connect Your Tools", "Clear chat", "Thinking", "Temperature", "Open WebUI", "Cursor", "Continue", "Cline",
-                     "/v1/chat/completions", "/metrics?format=json", "1500"):
+                     "/v1/chat/completions", "/metrics?format=json", "1500", "PRO-KV restore",
+                     "m.pro_kv", "pro.restore_seconds.last", "pro.hit_rate"):
             self.assertIn(word, text)
         self.assertEqual(self.call("HEAD", "/")[1], "")
         self.call("POST", "/", {}, status=405)
@@ -482,6 +486,14 @@ class Gpu(unittest.TestCase):
     def test_without_nvidia_smi(self):
         with mock.patch("shutil.which", return_value=None):
             self.assertEqual(sv.GpuProbe().get(), [])
+
+    def test_single_visible_gpu(self):
+        with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0", CUDA_DEVICE_ORDER="PCI_BUS_ID"), \
+                mock.patch("subprocess.run", return_value=SimpleNamespace(stdout="")) as run:
+            sv.GpuProbe().read()
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertIn("--id=0", call.args[0])
 
     def test_get_does_not_wait(self):
         with mock.patch("shutil.which", return_value="nvidia-smi"):
