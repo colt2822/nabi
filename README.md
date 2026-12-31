@@ -54,6 +54,10 @@ The launcher defaults to GPU 0 and respects `CUDA_VISIBLE_DEVICES`. The download
 The 10.56 GB n-gram table stays in host memory when enough RAM is available. Reduce `--max-seq`
 to save GPU memory. The limit counts both prompt and output tokens.
 
+You can also download to the NaBi store with `./bin/nabi pull qwen4-35b-a3b`. It checks the
+SHA-256 of both weight files and the tokenizer, then prints a command for the standalone
+runner. Use `--dry-run` to preview the download.
+
 ## Qwen3 on CPU and CUDA
 
 NaBi runs Qwen3-14B, Qwen3-32B and Qwen3-30B-A3B with 3.25-bit weights in C11 and CUDA. The 14B fits an 8 GB card and the 32B a 24 GB one.
@@ -92,8 +96,7 @@ Download [the v0.4.0 CPU archive](https://github.com/colt2822/nabi/releases/down
 [install.sh](https://github.com/colt2822/nabi/releases/download/v0.4.0/install.sh) and
 [SHA256SUMS](https://github.com/colt2822/nabi/releases/download/v0.4.0/SHA256SUMS) into one directory.
 The installer checks the archive before unpacking. It also works inside an already extracted release.
-No network, compiler, toolkit
-or root access is needed at install time.
+Installation requires no network, compiler, toolkit or root access.
 
 ```bash
 sha256sum -c SHA256SUMS
@@ -150,7 +153,7 @@ For inference from a checkout, build with `make -j2 nabi` (CPU) or `make -j2 nab
 | `./bin/nabi bench qwen3-14b --json` | Measure greedy prefill and decode, sample GPU power when available, and report file checks. |
 | `./bin/nabi rm qwen3-14b` | Delete that alias and its files from the local store. |
 
-The published aliases are `qwen3-14b` and `qwen3-32b`. Models live under `~/.nabi/models` or
+The published Qwen3 aliases are `qwen3-14b` and `qwen3-32b`. Models live under `~/.nabi/models` or
 `$NABI_HOME/models`. The `run`, `serve` and `bench` commands also accept a local `.nabi` path or a directory
 containing one model. Keep `tokenizer.json` beside it. Use `./bin/nabi bench --mock --json` to check the
 server's reply without measuring model performance.

@@ -3,6 +3,7 @@
     python3 -B -m unittest tests/test_nabi_ux.py
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -92,7 +93,10 @@ class Doctor(Case):
         self.assertEqual(r["recommended"], ["qwen3-14b"])
         r = self.report([gpu("RTX 4090", 25.77, 25, "8.9")])
         self.assertEqual(r["recommended"], ["qwen3-14b", "qwen3-32b"])  # never a model without a download
-        self.assertEqual(where(self.report([]))["qwen3-14b"], "cpu")
+        self.assertEqual(where(r)["qwen4-35b-a3b"], "gpu")
+        cpu = self.report([], ram=128)
+        self.assertEqual(where(cpu)["qwen3-14b"], "cpu")
+        self.assertIsNone(where(cpu)["qwen4-35b-a3b"])
 
     def test_fixes(self):
         fixes = lambda *a, **k: " ".join(f["problem"] + f["fix"] for f in self.report(*a, **k)["fixes"])
@@ -200,9 +204,45 @@ class Store(Case):
         self.assertIn("symlink", err)
 
     def test_pull_refuses(self):
-        for alias, text in (("qwen3-30b-a3b", "no public download"), ("qwen4-35b-a3b", "no public download"),
+        for alias, text in (("qwen3-30b-a3b", "no public download"),
                             ("llama", "no model called"), ("../x", "not a model name")):
             self.assertIn(text, self.nabi("pull", alias, "--dry-run", status=1)[1])
+
+    def test_qwen4_pull_and_standalone_runner(self):
+        alias = "qwen4-35b-a3b"
+        folder = self.models / alias
+        dry = self.nabi("pull", alias, "--dry-run")[0]
+        self.assertIn("colt2822/Qwen4-35B-A3B-NABI-2.25bit", dry)
+        self.assertIn("standalone", dry)
+        self.assertFalse(folder.exists())
+        files = {n: b"NABIBIN1\x05\0\0\0" if n.endswith(".nabi") else n.encode() for n in ux.QWEN4_FILES}
+        hashes = {n: hashlib.sha256(data).hexdigest() for n, data in files.items()}
+        sidecar = next(n for n in files if n.endswith(".ngram_q4"))
+
+        def download(cmd, **kw):
+            for name, data in files.items():
+                self.assertIn(name, cmd)
+                (folder / name).write_bytes(data)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.dict(ux.QWEN4_FILES, hashes), mock.patch.object(ux, "downloader", return_value=["hf", "download"]), \
+                mock.patch.object(ux.shutil, "disk_usage", return_value=mock.Mock(free=10**12)), \
+                mock.patch.object(subprocess, "run", download):
+            with mock.patch.dict(files, {sidecar: b"corrupt"}):
+                status, _, error = self.main("pull", alias)
+                self.assertEqual(status, 1)
+                self.assertIn(sidecar, error)
+                self.assertTrue((folder / ux.INCOMPLETE).exists())
+            status, out, _ = self.main("pull", alias)
+            self.assertEqual(status, 0)
+            self.assertIn("tools/qwen4_run.py", out)
+            self.assertIn(str(folder / sidecar), out)
+            self.assertFalse((folder / ux.INCOMPLETE).exists())
+        self.assertRegex(self.nabi("list")[0], r"qwen4-35b-a3b .* standalone CUDA runner")
+        for cmd in (["run", alias, "Hello"], ["bench", str(folder)], ["serve", str(ux.nabi_file(folder))]):
+            self.assertIn("tools/qwen4_run.py", self.nabi(*cmd, status=1)[1])
+        (folder / sidecar).unlink()
+        self.assertRegex(self.nabi("list")[0], r"qwen4-35b-a3b .* incomplete")
 
     def pull(self, verify=0):
         """Pull with a fake downloader. The commands that ran, and what main() returned."""

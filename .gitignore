@@ -3,5 +3,7 @@ dist/
 models/
 __pycache__/
 *.nabi
+*.ngram
+*.ngram_q4
 *.nabi_kv
 .env
