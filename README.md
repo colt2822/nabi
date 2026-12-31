@@ -5,6 +5,57 @@
   </picture>
 </p>
 
+NaBi runs quantized language models on a single machine. [v0.4.0](https://github.com/colt2822/nabi/releases/tag/v0.4.0)
+includes the Qwen3 CPU and CUDA engines, a local chat page and a standalone CUDA runner for
+[Qwen4-35B-A3B](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit).
+
+## Qwen4-35B-A3B at 512K
+
+The v5 runner decoded **142, 175 and 189 tokens/s** without drafts on the RTX 3090, 4090 and 5090.
+Each run used one GPU, a 523,776-token prompt and 512 output tokens. The table separates prompt
+processing (prefill) from wall-clock decode throughput in tokens/s. MTP uses the model's
+multi-token prediction layer. Hybrid mode also proposes tokens from earlier text.
+
+| GPU | No drafts | MTP | Hybrid | Prefill | Peak VRAM | Decode power, no drafts |
+|---|---:|---:|---:|---:|---:|---:|
+| RTX 3090 | 142 | 181† | 177† | 16–17 min | 16,120 MiB | 305 W |
+| RTX 4090 | 175 | 236 | 255 | 9.0–9.4 min | 16,249 MiB | 240 W |
+| RTX 5090 | 189 | 254 | 284 | 8.9–9.3 min | 16,408 MiB | 237 W |
+
+These are single runs per card and mode on the same text, with greedy decoding, CUDA Graphs,
+PRO-Q4 KV and a prewarmed INT4 n-gram table. Peak VRAM is the highest session sample at 100 ms
+intervals. Power is the average during decode. All three modes produced identical tokens on each
+card. Draft acceptance varies with the text. † The 3090 ran at reduced clocks during both draft runs.
+
+The 4090 recovered all three codes in one 512K retrieval prompt. The separate kernel comparison
+suite had unresolved reference or driver issues on these RTX hosts. See the
+[runner guide and measurement details](docs/QWEN4_NABI_V5.md) for the commands and limitations.
+
+### Run Qwen4 on one GPU
+
+Use the [v0.4.0 source](https://github.com/colt2822/nabi/tree/v0.4.0) on Linux with a C++17 compiler,
+Make, zlib development headers, Python 3.10+ and CUDA. The Qwen4 executable is built separately
+from the Qwen3 CLI, server and CPU release archive. From the source directory, set `QWEN4_ARCH`
+to `86` for the RTX 3090, `89` for the 4090 or `120` for the 5090 (CUDA 12.8 or later).
+
+```bash
+make -B qwen4-cuda QWEN4_ARCH=89
+python3 -m pip install numpy tokenizers huggingface_hub
+hf download colt2822/Qwen4-35B-A3B-NABI-2.25bit --local-dir models/qwen4
+(cd models/qwen4 && sha256sum -c SHA256SUMS)
+M=models/qwen4/qwen4_35b_a3b_25_75
+python3 tools/qwen4_run.py chat --engine build/nabi_qwen4_cuda \
+  --nabi "$M.nabi" --ngram "$M.ngram_q4" --tokenizer models/qwen4/tokenizer.json \
+  --kv pro-q4 --prewarm-ngram --max-seq 524288 --spec hybrid \
+  --prompt "What is the capital of France?"
+```
+
+The launcher defaults to GPU 0 and respects `CUDA_VISIBLE_DEVICES`. The download is about 24 GB.
+The 10.56 GB n-gram table stays in host memory when enough RAM is available. Reduce `--max-seq`
+to save GPU memory. The limit counts both prompt and output tokens.
+
+## Qwen3 on CPU and CUDA
+
 NaBi runs Qwen3-14B, Qwen3-32B and Qwen3-30B-A3B with 3.25-bit weights in C11 and CUDA. The 14B fits an 8 GB card and the 32B a 24 GB one.
 The native command-line program runs without Python. The server includes a chat page, an OpenAI-compatible API and an Ollama-compatible API subset. It needs only Python's standard library.
 
@@ -24,7 +75,7 @@ The native command-line program runs without Python. The server includes a chat 
 
 See [About the numbers](#about-the-numbers) for what they do and do not show.
 
-## Measured GPU power and efficiency
+### Measured GPU power and efficiency
 
 | GPU | Decode speed | Average power | Efficiency |
 | --- | ---: | ---: | ---: |
@@ -33,17 +84,20 @@ See [About the numbers](#about-the-numbers) for what they do and do not show.
 
 The RTX 3060 Ti ran at 59.7 tok/s during power measurements. The other decode speeds above come from separate benchmarks. No decode speed was reported for the P40 power measurement.
 
-## Quickstart
+## Qwen3 quickstart
 
 ### Install a Linux x86-64 release
 
-Keep the trusted `install.sh`, `SHA256SUMS` and chosen `.tar.gz` together. From that directory run
-`./install.sh` for CPU or `./install.sh --cuda` for a CUDA bundle. The installer checks the archive
-before unpacking. It also works inside an already extracted release. No network, compiler, toolkit
+Download [the v0.4.0 CPU archive](https://github.com/colt2822/nabi/releases/download/v0.4.0/nabi-v0.4.0-linux-x86_64-cpu.tar.gz),
+[install.sh](https://github.com/colt2822/nabi/releases/download/v0.4.0/install.sh) and
+[SHA256SUMS](https://github.com/colt2822/nabi/releases/download/v0.4.0/SHA256SUMS) into one directory.
+The installer checks the archive before unpacking. It also works inside an already extracted release.
+No network, compiler, toolkit
 or root access is needed at install time.
 
 ```bash
-./install.sh
+sha256sum -c SHA256SUMS
+sh install.sh
 export PATH="$HOME/.local/bin:$PATH"
 nabi doctor
 nabi bench --mock
@@ -118,7 +172,7 @@ python3 tools/nabi_inspect.py --verify /path/to/model.nabi
 ./bin/nabi serve /path/to/model.nabi
 ```
 
-## Manual setup
+## Qwen3 manual setup
 
 ### 1. Build
 
@@ -416,7 +470,7 @@ python3 tools/nabi_run.py --nabi model.nabi --chat --prompt 'Why is the sky blue
 ## Build release archives
 
 On a Linux x86-64 builder with GCC, zlib development headers, Python 3.10+ and GNU utilities,
-run `scripts/build_release.sh`. The default version comes from Git. Use `--version v1.2.3` and
+run `scripts/build_release.sh`. The default version comes from Git. Use `--version v0.4.0` and
 `--out-dir DIR` to override the name and `dist/` destination. Build on the oldest glibc you
 intend to support. For repeat builds use the same toolchain, source and `SOURCE_DATE_EPOCH`
 (defaults to the last commit time).
@@ -437,12 +491,17 @@ make nabi-cuda cuda-test    # GPU kernels against the C reference, no model need
 NABI_GPU=0 make test_nabi_moe.run test_nabi_prokv_cuda.run test_nabi_prokv_serve.run
 ```
 
+NumPy enables the Qwen4 launcher and sidecar tests. The operation tests also use PyTorch and
+a Transformers release with Qwen4-MoE support. To compare with the GPU kernels on an RTX 4090,
+run `NABI_GPU=0 NVCC=nvcc NABI_Q4_ARCH=sm_89 make test_nabi_qwen4_ops.run`.
+
 ## Layout
 
 | Path | Content |
 |---|---|
 | `src/`, `include/` | CPU engine, CUDA engine, tokenizer, KV cache, command-line program |
 | `tools/nabi_run.py` | Run one prompt |
+| `tools/qwen4_run.py`, `src/nabi_qwen4_cuda.cu` | Standalone [Qwen4 v5](docs/QWEN4_NABI_V5.md) text runner and benchmarks |
 | `bin/nabi`, `tools/nabi_ux.py` | Model management, chat, serving and benchmarks |
 | `tools/nabi_serve.py`, `tools/nabi_webui.py` | OpenAI and Ollama endpoints, built-in chat page |
 | `tools/nabi_inspect.py` | Check a file, or plan memory for a model |
@@ -451,6 +510,6 @@ NABI_GPU=0 make test_nabi_moe.run test_nabi_prokv_cuda.run test_nabi_prokv_serve
 
 ## License
 
-The code is under the [MIT license](LICENSE). The model weights are separate and follow the Apache 2.0 license of Qwen3.
+The code is under the [MIT license](LICENSE). The Qwen3 and [Qwen4 weights](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit/blob/main/LICENSE) are distributed separately under Apache 2.0.
 
 Need custom 3.25-bit quantization or air-gapped local inference? Email Colt@elyraon.com.co.
