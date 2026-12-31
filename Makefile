@@ -21,7 +21,7 @@ C_TESTS  := $(BUILD)/test_nabi $(BUILD)/test_nabi_portable $(BUILD)/test_nabi_ti
 RUN_C    := $(notdir $(C_TESTS:%=%.run))
 RUN_PY   := $(patsubst tests/%.py,%.run,$(wildcard tests/test_*.py))
 
-.PHONY: all nabi cuda-engine nabi-cuda cuda-test test clean $(RUN_C) $(RUN_PY)
+.PHONY: all nabi cuda-engine nabi-cuda qwen4-cuda cuda-test test clean $(RUN_C) $(RUN_PY)
 
 all: nabi
 
@@ -35,6 +35,17 @@ $(CLI): $(CLI_SRC) $(HEADERS) Makefile | $(BUILD)
 # The GPU engine, for build/nabi and the Python tools with --backend cuda. Building needs nvcc but no GPU.
 cuda-engine: $(CUDA_LIB)
 nabi-cuda: nabi cuda-engine
+
+# Standalone Qwen4 v5 runner. Build for one card at a time, e.g. QWEN4_ARCH=89 for RTX 4090.
+QWEN4_ARCH  ?= 86
+QWEN4_FLAGS ?= $(if $(filter 61,$(QWEN4_ARCH)),-DNABI_QWEN4_SM61)
+QWEN4_HEADERS := src/nabi_qwen4_prokv.cuh src/nabi_qwen4_ops.cuh src/nabi_qwen4_moe_fast.cuh \
+                 src/nabi_225bit_cuda.cuh src/nabi3_cuda_ops.cuh src/nabi_cuda_ops.cuh
+qwen4-cuda: $(BUILD)/nabi_qwen4_cuda
+
+$(BUILD)/nabi_qwen4_cuda: src/nabi_qwen4_cuda.cu $(QWEN4_HEADERS) $(HEADERS) Makefile | $(BUILD)
+	$(NVCC) -std=c++17 -O3 -gencode arch=compute_$(QWEN4_ARCH),code=sm_$(QWEN4_ARCH) \
+	    $(QWEN4_FLAGS) $(QWEN4_CC) -Iinclude $< -lz -o $@
 
 $(BUILD)/cuda_%.o: src/nabi_%.c $(HEADERS) Makefile | $(BUILD)
 	$(CC) $(BASE) $(CFLAGS) -fPIC -c $< -o $@
@@ -74,7 +85,7 @@ $(RUN_C): %.run: $(BUILD)/%
 	$<
 
 $(RUN_PY): %.run: tests/%.py $(CLI)
-	$(PYTHON) -B -m unittest $<
+	$(PYTHON) -B -m unittest discover -s tests -p '$(<F)'
 
 $(BUILD):
 	mkdir -p $@
