@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Build from the checkout, never from a possibly machine-specific build/ or compiler cache.
+set -euo pipefail
+umask 022
+export LC_ALL=C
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+out="$root/dist"
+version=
+cuda_lib=
+
+usage() {
+    echo "Usage: $0 [--version NAME] [--out-dir DIR] [--cuda-lib /path/to/libnabi_cuda.so]"
+    echo "Build a CPU archive and, with a prebuilt library from the same revision, a CUDA archive."
+}
+while (($#)); do
+    case $1 in
+        --version) version=${2:?missing version}; shift 2 ;;
+        --out-dir) out=${2:?missing output directory}; shift 2 ;;
+        --cuda-lib) cuda_lib=$(realpath -e -- "${2:?missing CUDA library}"); shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+[[ $(uname -s -m) == "Linux x86_64" ]] || { echo "Build on Linux x86-64." >&2; exit 1; }
+if [[ -n $cuda_lib ]]; then
+    # Inspect a supplied library without loading it on the build host.
+    if ! readelf -h "$cuda_lib" | grep 'Machine:.*X86-64' >/dev/null ||
+       ! nm -D --defined-only "$cuda_lib" | grep ' T nabi_cuda_create$' >/dev/null; then
+        echo "Expected a Linux x86-64 libnabi_cuda.so exporting nabi_cuda_create." >&2
+        exit 1
+    fi
+fi
+mkdir -p -- "$out"
+out=$(cd -- "$out" && pwd)
+cd "$root"
+version=${version:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
+[[ $version =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,79}$ ]] || { echo "Invalid version: $version" >&2; exit 2; }
+epoch=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || echo 0)}
+[[ $epoch =~ ^[0-9]+$ ]] || { echo "Invalid SOURCE_DATE_EPOCH." >&2; exit 2; }
+work=$(mktemp -d /tmp/nabi-release.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+stage="$work/runtime"
+build="$stage/build"
+mkdir -p "$build" "$stage"/{bin,tools,deploy,assets,docs} "$work"/{artifacts,check-bin,home}
+
+# No global AVX flags. The kernels dispatch on AVX2/FMA/F16C at runtime.
+# Link by soname and look up siblings after extraction, even under a different HOME.
+cc=("${CC:-cc}" -std=c11 -O3 -march=x86-64 -mtune=generic -Iinclude -Wall -Wextra)
+shared=(-D_GNU_SOURCE -fPIC -shared "-Wl,-z,defs")
+local_libs=("-L$build" "-Wl,-rpath,\$ORIGIN")
+"${cc[@]}" "${shared[@]}" src/nabi_{block_runner,3bit_cpu,kernel}.c -pthread -lm -o "$build/libnabi_block.so"
+"${cc[@]}" "${shared[@]}" src/nabi_{run,kv_vault,ngram}.c -fopenmp -pthread "${local_libs[@]}" \
+    -lnabi_block -ldl -lz -lm -o "$build/libnabi_run.so"
+"${cc[@]}" "${shared[@]}" src/nabi_sample.c -lm -o "$build/libnabi_sample.so"
+# The CLI only needs POSIX. Avoid glibc 2.38's C23 strtoull dependency with newer GNU headers.
+"${cc[@]}" -D_POSIX_C_SOURCE=200809L -DNABI_CLI_TOK src/nabi_{cli,tok}.c "${local_libs[@]}" \
+    -lnabi_run -lnabi_block -ldl -lm -o "$build/nabi"
+
+install -m 755 bin/nabi "$stage/bin/"
+install -m 755 scripts/install.sh "$stage/"
+install -m 644 LICENSE README.md "$stage/"
+install -m 644 assets/nabi_wordmark{,_light}.svg "$stage/assets/"
+install -m 644 docs/NABI_V3_SPEC.md "$stage/docs/"
+install -m 644 tools/nabi_{arch,batch_scheduler,format,grammar,inspect,run,serve,ux,webui}.py "$stage/tools/"
+install -m 755 tools/nabi_bench_compare.py "$stage/tools/"
+install -m 644 deploy/{README.md,nabi-server@.service,8081.env.example,8082.env.example} "$stage/deploy/"
+install -m 755 scripts/install.sh "$work/artifacts/"
+ln -s "$(command -v python3)" "$work/check-bin/python3"
+
+package() {
+    local name="nabi-$version-linux-x86_64-$1"
+    local bundle="$work/$name" check="$work/check-$1"
+    cp -a "$stage" "$bundle"
+    echo "$name" > "$bundle/RELEASE"
+    if [[ $1 == cuda ]]; then
+        install -m 755 "$cuda_lib" "$bundle/build/libnabi_cuda.so"
+    fi
+    (cd "$bundle" && find . -type f -print0 | sort -z | xargs -0 sha256sum > "$work/manifest")
+    mv "$work/manifest" "$bundle/SHA256SUMS"
+    tar --format=gnu --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$work" -cf - "$name" \
+        | gzip -n > "$work/artifacts/$name.tar.gz"
+
+    # Test exactly the shipped bytes, without a compiler, CUDA, source cache or checkout on PATH.
+    mkdir "$check"
+    tar -xzf "$work/artifacts/$name.tar.gz" -C "$check"
+    (cd "$check/$name" && sha256sum --strict --quiet -c SHA256SUMS)
+    local run=(env -i HOME="$work/home" PATH="$work/check-bin" CUDA_VISIBLE_DEVICES= "$check/$name/bin/nabi")
+    (cd "$check" && "${run[@]}" doctor && "${run[@]}" bench --mock)
+}
+
+package cpu
+if [[ -n $cuda_lib ]]; then
+    package cuda
+fi
+(cd "$work/artifacts" && sha256sum -- *.tar.gz install.sh > SHA256SUMS)
+install -m 644 "$work/artifacts/"*.tar.gz "$work/artifacts/SHA256SUMS" "$out/"
+install -m 755 "$work/artifacts/install.sh" "$out/"
+(cd "$out" && sha256sum --strict -c SHA256SUMS)
+echo "Release files in $out"

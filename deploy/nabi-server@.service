@@ -1,0 +1,20 @@
+[Unit]
+Description=NaBi local inference server on port %i
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=%h/.config/nabi/%i.env
+ExecStart=%h/.local/bin/nabi serve ${NABI_MODEL} --backend cuda --host 127.0.0.1 --port %i --kv-quant q8
+Restart=on-failure
+RestartSec=10s
+KillMode=mixed
+TimeoutStopSec=30s
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -172,25 +172,44 @@ def doctor_report():
     gpu = best_gpu(gpus)
     cc = shutil.which(os.environ.get("CC", "cc"))
     project = shlex.quote(str(ROOT))
-    cache = Path(os.environ.get("NABI_RUN_CACHE") or Path.home() / ".cache" / "nabi_run")
-    engine = bool(cc) or any(cache.glob("libnabi_run-*.so"))
     build = {"nabi": CLI_BIN.exists(), "libnabi_cuda": CUDA_LIB.exists(), "compiler": bool(cc)}
     fixes = []
     fix = lambda problem, how: fixes.append(dict(problem=problem, fix=how))
-    if not cpu["ok"]:
-        fix(f"This CPU lacks {', '.join(f.upper() for f in ('avx2', 'fma', 'f16c') if not cpu[f])}.",
-            "Use a machine with an Intel Haswell (2013), AMD Zen or newer CPU. In a VM, pass the host's CPU type through.")
-    if not engine:
-        fix("There is no C compiler, and the engine is compiled on first use.",
-            "sudo apt install build-essential zlib1g-dev libssl-dev")
-    if not build["nabi"]:
-        fix("The command-line engine build/nabi is not built.", f"cd {project} && make -j2 nabi")
+    release = (ROOT / "RELEASE").is_file()
+    if release:
+        # Releases use runtime ISA dispatch and ship the engine and sampler.
+        # A compiler or a populated source cache cannot fix a broken install.
+        import nabi_run
+        import nabi_serve
+        cpu["ok"] = cpu["arch"] == "x86_64"
+        try:
+            nabi_run.load_library()
+            nabi_serve.load_sampler()
+            subprocess.run([CLI_BIN, "--help"], check=True, capture_output=True, timeout=10)
+            engine = cpu["ok"]
+        except (OSError, AttributeError, subprocess.SubprocessError) as e:
+            engine = False
+            fix(f"The packaged CPU engine failed to load ({e}).",
+                "Check the Linux x86-64 runtime, glibc, zlib and libgomp, then reinstall the archive.")
+        build["release"] = (ROOT / "RELEASE").read_text().strip()
+    else:
+        cache = Path(os.environ.get("NABI_RUN_CACHE") or Path.home() / ".cache" / "nabi_run")
+        engine = bool(cc) or any(cache.glob("libnabi_run-*.so"))
+        if not cpu["ok"]:
+            fix(f"This CPU lacks {', '.join(f.upper() for f in ('avx2', 'fma', 'f16c') if not cpu[f])}.",
+                "Use a machine with an Intel Haswell (2013), AMD Zen or newer CPU. In a VM, pass the host's CPU type through.")
+        if not engine:
+            fix("There is no C compiler, and the engine is compiled on first use.",
+                "sudo apt install build-essential zlib1g-dev libssl-dev")
+        if not build["nabi"]:
+            fix("The command-line engine build/nabi is not built.", f"cd {project} && make -j2 nabi")
     usable = bool(gpu) and cap_number(gpu["compute_cap"]) >= 61
     if gpu and not usable:
         fix(f"{gpu['name']} is older than Pascal (compute capability {gpu['compute_cap']}); the GPU engine needs 6.1.",
             "Run on the CPU, which nabi does by itself, or use a GTX 10-series card or newer.")
     elif gpu and not build["libnabi_cuda"]:
         fix(f"{gpu['name']} is not used: the GPU engine build/libnabi_cuda.so is not built.",
+            "Install the matching CUDA release or keep using the CPU." if release else
             f"Install a CUDA 12 toolkit and libssl-dev, then: cd {project} && {cuda_build_command(gpu['compute_cap'])}")
     elif gpu and gpu["compute_cap"] not in DEFAULT_CUDA:
         fix(f"The default GPU build has no code for {gpu['name']} (compute capability {gpu['compute_cap']}).",
