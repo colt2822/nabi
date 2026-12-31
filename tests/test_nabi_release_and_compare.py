@@ -64,6 +64,7 @@ class Release(Case):
             python.symlink_to(sys.executable)
         env = dict(PATH=str(self.tmp), HOME=str(self.tmp), OMP_NUM_THREADS="2", CUDA_VISIBLE_DEVICES="")
         p = self.command(command, *args, "--json", env=env, status=status)
+        self.assertNotIn("built without OpenMP", p.stderr)
         self.assertFalse((self.tmp / ".cache/nabi_run").exists())
         return json.loads(p.stdout)
 
@@ -101,7 +102,7 @@ class Release(Case):
         # Cross the 16-token calibration window in the relocated native CLI.
         prompt = ",".join(map(str, range(1, 18)))
         run = self.isolated(root / "build/nabi", "--nabi", model, "--backend", "cpu", "--prompt", prompt,
-                            "--kv-quant", "q4", "--pro-kv", "--threads", "1", "--max-tokens", "5")
+                            "--kv-quant", "q4", "--pro-kv", "--threads", "2", "--max-tokens", "5")
         self.assertEqual((run["version"], run["num_experts"], run["num_experts_per_tok"]), (4, 4, 2))
         self.assertEqual((run["kv_quant"], run["pro_kv"], run["new_tokens"]), ("q4", True, 5))
 

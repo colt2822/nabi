@@ -53,7 +53,7 @@ local_libs=("-L$build" "-Wl,-rpath,\$ORIGIN")
     -lnabi_block -ldl -lz -lm -o "$build/libnabi_run.so"
 "${cc[@]}" "${shared[@]}" src/nabi_sample.c -lm -o "$build/libnabi_sample.so"
 # The CLI only needs POSIX. Avoid glibc 2.38's C23 strtoull dependency with newer GNU headers.
-"${cc[@]}" -D_POSIX_C_SOURCE=200809L -DNABI_CLI_TOK src/nabi_{cli,tok}.c "${local_libs[@]}" \
+"${cc[@]}" -D_POSIX_C_SOURCE=200809L -DNABI_CLI_TOK -fopenmp src/nabi_{cli,tok}.c "${local_libs[@]}" \
     -lnabi_run -lnabi_block -ldl -lz -lm -o "$build/nabi"
 
 install -m 755 bin/nabi "$stage/bin/"
