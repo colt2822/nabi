@@ -19,6 +19,7 @@
 #define NABI_CUDA_OPS_CUH
 
 #include "nabi_cuda_engine.h"
+#include "nabi_kv_quant.h"
 
 #include <cfloat>
 #include <cmath>
@@ -44,6 +45,7 @@ namespace {
 enum {
     KMAX = NABI_CUDA_KMAX,
     PAGE = NABI_CUDA_PAGE_TOKENS,
+    PRO = NABI_KVQ_MEAN_TOKENS,
     DIM = NABI_CUDA_HEAD_DIM,
     SPLITS = 8,         /* shares of the input groups in gemv */
     PARTS = 32,         /* shares of the KV pages in attention, at most */
@@ -51,6 +53,8 @@ enum {
     BLOCK = 128,        /* threads: four warps */
     SAMPLE_BLOCK = 512
 };
+static_assert(PRO > 0 && PRO <= PAGE, "PRO-KV rewrites its window in the first page");
+static_assert(NABI_KV_MAX_PAGES <= 65535, "a page list entry packs a frame and a logical page");
 static_assert((int)DIM == (int)NABI_COLS && (int)DIM == (int)BLOCK, "a head is one input group and one gemv block");
 
 /* One rounded input group. q is in dp4a order, as in src/nabi_cuda.cu. */
@@ -374,6 +378,9 @@ struct gemv_args {
     float *q;         /* [k][heads][DIM] after the norm, if any, and RoPE */
     float *sketch;    /* [k][heads + kv_heads][DIM] after the norm, if any, before RoPE; or NULL */
     kv_cache kv;
+    const float *mean; /* PRO-KV after calibration: [layer][kv_head][DIM] */
+    __half *calib;     /* during calibration: first token of this pass, same inner layout */
+    size_t stride;     /* elements per calibration token */
     int32_t layer;
     float eps;
 };
@@ -396,6 +403,41 @@ __device__ __forceinline__ void kv_put_q8(int8_t *code, __half *scale, float x, 
     if (lane == 0) *scale = h;
 }
 
+struct alignas(16) rotation {
+    float c[DIM / 2], s[DIM / 2];
+};
+
+__device__ __forceinline__ void rotate_head(float x[4], const float *cosine, const float *sine, int lane) {
+#pragma unroll
+    for (int j = 0; j < 2; j++) { /* channel i turns with i + 64 */
+        const float c = cosine[lane + 32 * j], s = sine[lane + 32 * j];
+        const float lo = x[j], hi = x[j + 2];
+        x[j] = lo * c - hi * s;
+        x[j + 2] = hi * c + lo * s;
+    }
+}
+
+__device__ __forceinline__ void put_kv(const kv_cache &kv, uint32_t frame, size_t index, int slot, const float x[4], int lane) {
+    if (kv.quant == NABI_CUDA_KV_Q4) {
+        uint8_t *block = (uint8_t *)(kv.data + frame * kv.frame) + index * KV_Q4_BLOCK;
+        uint8_t *code = block + slot * (DIM / 2);
+        __half *scale = (__half *)(block + PAGE * (DIM / 2)) + slot * KV_GROUPS;
+#pragma unroll
+        for (int j = 0; j < 4; j++) kv_put_q4(code + 16 * j, scale + j, x[j], lane);
+    } else if (kv.quant) {
+        uint8_t *block = (uint8_t *)(kv.data + frame * kv.frame) + index * KV_Q8_BLOCK;
+        int8_t *code = (int8_t *)block + slot * DIM;
+        __half *scale = (__half *)(block + PAGE * DIM) + slot * KV_GROUPS;
+#pragma unroll
+        for (int j = 0; j < 4; j++) kv_put_q8(code + 32 * j, scale + j, x[j], lane);
+    } else { /* keys and values of all heads are consecutive in a frame */
+        size_t row = index * PAGE + slot;
+        __half *dst = (__half *)(kv.data + frame * kv.frame + row * DIM + lane);
+#pragma unroll
+        for (int j = 0; j < 4; j++) dst[32 * j] = __float2half_rn(x[j]);
+    }
+}
+
 /* Heads of 128 rows out of the block's shared memory: QK-RMSNorm if the model has it, RoPE, KV store. Warp = token. */
 __device__ __forceinline__ void finish_head(const gemv_args &a, const float *x_in, int head, int t, int lane) {
     const int kind = head < a.kv.heads ? 0 : head < a.kv.heads + a.kv.kv_heads ? 1 : 2;
@@ -414,43 +456,56 @@ __device__ __forceinline__ void finish_head(const gemv_args &a, const float *x_i
         for (int j = 0; j < 4; j++) {
             if (a.sketch) a.sketch[(t * (a.kv.heads + a.kv.kv_heads) + head) * DIM + lane + 32 * j] = x[j];
         }
+        if (kind == 1 && (a.calib || a.mean)) {
+            const size_t offset = ((size_t)a.layer * a.kv.kv_heads + head - a.kv.heads) * DIM + lane;
 #pragma unroll
-        for (int j = 0; j < 2; j++) { /* channel i turns with i + 64 */
-            float c = a.step->cos[t][lane + 32 * j], s = a.step->sin[t][lane + 32 * j];
-            float lo = x[j], hi = x[j + 2];
-            x[j] = lo * c - hi * s;
-            x[j + 2] = hi * c + lo * s;
+            for (int j = 0; j < 4; j++) {
+                if (a.calib) { /* use the saved precision now, so a rewind can reproduce these rows */
+                    const __half h = __float2half_rn(x[j]);
+                    a.calib[t * a.stride + offset + j * 32] = h;
+                    x[j] = __half2float(h);
+                } else x[j] -= a.mean[offset + j * 32];
+            }
         }
+        rotate_head(x, a.step->cos[t], a.step->sin[t], lane);
     }
     if (kind == 0) {
         float *q = a.q + (t * a.kv.heads + head) * DIM + lane;
 #pragma unroll
         for (int j = 0; j < 4; j++) q[32 * j] = x[j];
-    } else if (a.kv.quant == NABI_CUDA_KV_Q4) {
-        uint8_t *block = (uint8_t *)(a.kv.data + a.step->frame[t] * a.kv.frame) +
-                         ((size_t)a.layer * 2 * a.kv.kv_heads + (head - a.kv.heads)) * KV_Q4_BLOCK;
-        uint8_t *code = block + a.step->slot[t] * (DIM / 2);
-        __half *scale = (__half *)(block + PAGE * (DIM / 2)) + a.step->slot[t] * KV_GROUPS;
-#pragma unroll
-        for (int j = 0; j < 4; j++) kv_put_q4(code + 16 * j, scale + j, x[j], lane);
-    } else if (a.kv.quant) {
-        uint8_t *block = (uint8_t *)(a.kv.data + a.step->frame[t] * a.kv.frame) +
-                         ((size_t)a.layer * 2 * a.kv.kv_heads + (head - a.kv.heads)) * KV_Q8_BLOCK;
-        int8_t *code = (int8_t *)block + a.step->slot[t] * DIM;
-        __half *scale = (__half *)(block + PAGE * DIM) + a.step->slot[t] * KV_GROUPS;
-#pragma unroll
-        for (int j = 0; j < 4; j++) kv_put_q8(code + 32 * j, scale + j, x[j], lane);
-    } else { /* keys and values of all heads are consecutive in a frame */
-        size_t row = ((size_t)a.layer * 2 * a.kv.kv_heads + (head - a.kv.heads)) * PAGE + a.step->slot[t];
-        __half *kv = (__half *)(a.kv.data + a.step->frame[t] * a.kv.frame + row * DIM + lane);
-#pragma unroll
-        for (int j = 0; j < 4; j++) kv[32 * j] = __float2half_rn(x[j]);
+    } else {
+        const size_t index = (size_t)a.layer * 2 * a.kv.kv_heads + head - a.kv.heads;
+        put_kv(a.kv, a.step->frame[t], index, a.step->slot[t], x, lane);
     }
 }
 
-struct rotation {
-    float c[DIM / 2], s[DIM / 2];
-};
+/* One warp owns a layer and key head. The pass ending at PRO attends to the original
+ * keys. Only then fit and encode the whole window, including the last layer of wide
+ * prefill. On rewind to n < PRO, reproduce the uncentered prefix from the same halves. */
+__global__ void pro_encode_kernel(kv_cache kv, uint32_t frame, size_t stride, const __half *calib,
+                                  float *mean, const rotation *turn, int n) {
+    const int lane = threadIdx.x & 31, head = blockIdx.x * (BLOCK / 32) + (threadIdx.x >> 5);
+    const size_t at = (size_t)head * DIM + lane;
+    if (at >= stride) return;
+    const size_t index = head + head / kv.kv_heads * kv.kv_heads;
+    float m[4] = {};
+    if (n == PRO) {
+        for (int t = 0; t < PRO; t++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) m[j] += __half2float(calib[t * stride + at + 32 * j]);
+#pragma unroll
+        for (int j = 0; j < 4; j++) m[j] /= PRO;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) mean[at + 32 * j] = m[j];
+    for (int t = 0; t < n; t++) {
+        float x[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) x[j] = __half2float(calib[t * stride + at + 32 * j]) - m[j];
+        rotate_head(x, turn[t].c, turn[t].s, lane);
+        put_kv(kv, frame, index, t, x, lane);
+    }
+}
 
 /* Frames are consecutive immediately after reset. Each block owns one (position, layer, KV head)
  * and turns its key by the document's offset; channel i turns with i + 64. V is never rounded a
@@ -579,11 +634,32 @@ __global__ void gemv_kernel(job j, gemv_args a, const act *__restrict__ acts) {
 struct attention_args {
     int32_t k, seen, parts, frames, layer, segment;
     const float *q;
-    const uint32_t *pages; /* frames in position order */
+    const uint32_t *pages; /* logical page in the high half, resident frame in the low half */
+    const float *mean;     /* PRO-KV: [layer][kv_head][DIM] */
+    const rotation *turn;  /* indexed by logical position, including after paging */
     kv_cache kv;
     float *out;            /* as in act_args */
     float2 *stat, *page_stat;
 };
+
+/* Fuse the FP32 correction into the key in registers. All queries sharing this
+ * key get <q, dequant(R(k-mean)) + R mean>, with no expanded cache in VRAM.
+ * Each lane reads four channels. Its RoPE partners are in lane (lane ^ 16). */
+struct mean_lane { float4 same, other; };
+
+__device__ __forceinline__ mean_lane load_mean(const attention_args &a, int head, int lane) {
+    const float4 *p = (const float4 *)(a.mean + ((size_t)a.layer * a.kv.kv_heads + head) * DIM);
+    const float4 other = p[lane ^ 16];
+    return {p[lane], lane < 16 ? make_float4(-other.x, -other.y, -other.z, -other.w) : other};
+}
+
+__device__ __forceinline__ void add_mean(const mean_lane &m, float k[4], const rotation &r, int lane) {
+    const float4 c = ((const float4 *)r.c)[lane & 15], s = ((const float4 *)r.s)[lane & 15];
+    k[0] += __fmaf_rn(m.other.x, s.x, m.same.x * c.x);
+    k[1] += __fmaf_rn(m.other.y, s.y, m.same.y * c.y);
+    k[2] += __fmaf_rn(m.other.z, s.z, m.same.z * c.z);
+    k[3] += __fmaf_rn(m.other.w, s.w, m.same.w * c.w);
+}
 
 /* What one lane reads of row r of a KV block: channels 4 * lane .. 4 * lane + 3. */
 template <int QUANT> __device__ __forceinline__ uint2 kv_load(const uint8_t *block, int r, int lane) {
@@ -608,13 +684,14 @@ template <int QUANT> __device__ __forceinline__ void kv_unpack(uint2 b, float x[
 
 /* Softmax over a share of the pages in one pass: weights are relative to the largest score so far
  * and the sums are rescaled when it grows. SHARE query heads read the same keys and values. */
-template <int SHARE, int QUANT = 0>
+template <int SHARE, int QUANT = 0, bool CENTERED = false>
 __global__ void attention_kernel(attention_args a) {
     int unit = blockIdx.x * (BLOCK / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (unit >= a.k * a.kv.kv_heads * a.parts) return;
     int part = unit % a.parts, kv_head = unit / a.parts % a.kv.kv_heads, t = unit / a.parts / a.kv.kv_heads;
     const int seen = a.seen + t + 1, pages = (seen + PAGE - 1) / PAGE;
     const size_t first = (size_t)t * a.kv.heads + kv_head * SHARE;
+    const mean_lane mean = CENTERED ? load_mean(a, kv_head, lane) : mean_lane{};
 
     float q[SHARE][4], acc[SHARE][4], top[SHARE], total[SHARE];
 #pragma unroll
@@ -626,7 +703,8 @@ __global__ void attention_kernel(attention_args a) {
     }
     for (int v = pages * part / a.parts, end = pages * (part + 1) / a.parts; v < end; v++) {
         const size_t block = kv_block(QUANT);
-        const uint8_t *keys = (const uint8_t *)(a.kv.data + a.pages[v] * a.kv.frame) +
+        const uint32_t page_id = a.pages[v];
+        const uint8_t *keys = (const uint8_t *)(a.kv.data + (uint16_t)page_id * a.kv.frame) +
                               ((size_t)a.layer * 2 * a.kv.kv_heads + kv_head) * block;
         const uint8_t *values = keys + a.kv.kv_heads * block;
         const int used = seen - v * PAGE < PAGE ? seen - v * PAGE : PAGE;
@@ -646,6 +724,7 @@ __global__ void attention_kernel(attention_args a) {
             for (int r = 0; r < NABI_ATT_ROWS; r++) {
                 float k[4];
                 kv_unpack<QUANT>(kb[r], k);
+                if (CENTERED) add_mean(mean, k, a.turn[(page_id >> 16) * PAGE + r0 + r], lane);
 #pragma unroll
                 for (int s = 0; s < SHARE; s++)
                     w[s][r] = q[s][0] * k[0] + q[s][1] * k[1] + q[s][2] * k[2] + q[s][3] * k[3];

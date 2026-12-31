@@ -5,6 +5,7 @@
  * reason. -DNABI_NO_SIMD builds the portable path alone. */
 #include "nabi_kv_quant.h"
 
+#include <math.h>
 #include <string.h>
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(NABI_NO_SIMD)
@@ -321,6 +322,60 @@ int nabi_kvq_accumulate(nabi_kvq_format format, size_t dim, const void *page, si
         k->add(format, codes + b * bytes, stride, n, c, base, out + b * B);
     }
     return 0;
+}
+
+/* ---- PRO-KV ------------------------------------------------------------------- */
+
+void nabi_kvq_turn(size_t dim, size_t pos, const float *inv_freq, float *turn) {
+    for (size_t i = 0; i < dim / 2; i++) {
+        const float angle = (float)pos * inv_freq[i];
+        turn[i] = cosf(angle);
+        turn[i + dim / 2] = sinf(angle);
+    }
+}
+
+void nabi_kvq_rotate(size_t dim, const float *turn, float *x) {
+    const size_t half = dim / 2;
+    for (size_t i = 0; i < half; i++) {
+        const float lo = x[i], hi = x[i + half];
+        x[i] = lo * turn[i] - hi * turn[i + half];
+        x[i + half] = hi * turn[i] + lo * turn[i + half];
+    }
+}
+
+int nabi_kvq_mean_fit(size_t dim, size_t n, const uint16_t *keys, size_t stride, float *mean) {
+    if (!n) return -1;
+    memset(mean, 0, dim * sizeof *mean);
+    for (size_t t = 0; t < n; t++, keys += stride)
+        for (size_t i = 0; i < dim; i++) mean[i] += f16_to_f32(keys[i]);
+    for (size_t i = 0; i < dim; i++) {
+        mean[i] /= (float)n;
+        if (!isfinite(mean[i])) return -1;
+    }
+    return 0;
+}
+
+void nabi_kvq_mean_remove(size_t dim, const float *mean, float *key) {
+    for (size_t i = 0; i < dim; i++) key[i] -= mean[i];
+}
+
+/* <q, R m> = sum of cos (q0 m0 + q1 m1) + sin (q1 m0 - q0 m1) over the channel pairs. */
+void nabi_kvq_mean_probe(size_t dim, const float *mean, const float *query, float *probe) {
+    const size_t half = dim / 2;
+    for (size_t i = 0; i < half; i++) {
+        probe[i] = query[i] * mean[i] + query[i + half] * mean[i + half];
+        probe[i + half] = query[i + half] * mean[i] - query[i] * mean[i + half];
+    }
+}
+
+/* Eight sums, added in a fixed order: a compiler may vectorize this without changing it. */
+float nabi_kvq_mean_score(size_t dim, const float *probe, const float *turn) {
+    float s[8] = {0};
+    size_t i = 0;
+    for (; i + 8 <= dim; i += 8)
+        for (size_t j = 0; j < 8; j++) s[j] += probe[i + j] * turn[i + j];
+    for (; i < dim; i++) s[i % 8] += probe[i] * turn[i];
+    return ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
 }
 
 /* ---- Memory plan ------------------------------------------------------------ */

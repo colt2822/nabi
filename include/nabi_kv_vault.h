@@ -13,7 +13,17 @@ extern "C" {
  * [16][128] codes and then [16][4] binary16 scales. Q4_0 codes are signed (-8..7), the
  * even channel in the low half of a byte; GGML rows, as in nabi_run.c, hold code + 8.
  * sketch_layer is 0 in files with mode 0, and ignored there when read. Above the model's
- * positions mode also holds max_seq << 2: YaRN makes the keys depend on it. */
+ * positions mode also holds max_seq << 2: YaRN makes the keys depend on it.
+ *
+ * PRO-KV (nabi_kv_quant.h): NABI_VAULT_PRO is set in kv_quant, so an engine without it,
+ * an older one included, refuses the file. The keys of the pages are then centered, and
+ * between the tokens and the pages the file has what is needed to read and continue them:
+ *
+ *     nabi_vault_mean   window, rows = min(pos, window), 0, 0
+ *     float mean[layers][kv_heads][dim]             zeros, and keys not centered, while pos < window
+ *     binary16 calib[rows][layers][kv_heads][dim]   the first keys, before RoPE */
+#define NABI_VAULT_PRO 0x100u
+
 typedef struct {
     uint8_t model[32], overlay[32];
     uint32_t layers, hidden, heads, kv_heads, dim, vocab;
@@ -28,6 +38,8 @@ typedef struct {
     uint64_t pos, query;
 } nabi_vault_header;
 
+typedef struct { uint32_t window, rows, reserved[2]; } nabi_vault_mean;
+
 /* Logical page order. Dropped pages have no payload, dual-tier pages share one. */
 typedef struct {
     const nabi_vault_header *header;
@@ -36,6 +48,9 @@ typedef struct {
     const uint32_t *tokens;
     const uint8_t *payload;
     size_t length;
+    const nabi_vault_mean *mean; /* these three are NULL without NABI_VAULT_PRO */
+    const float *key_mean;
+    const uint16_t *calib;
 } nabi_vault_view;
 
 typedef int (*nabi_vault_read_page)(void *, uint32_t, void *);

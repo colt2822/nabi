@@ -518,6 +518,7 @@ __global__ void heads_kernel(gemv_args a, const float *__restrict__ x, int k) {
     const int many = head < heads ? heads : kv_heads; /* heads of this matrix */
     a.step += t / KMAX;
     a.q += (size_t)(t / KMAX * KMAX) * heads * DIM;
+    if (a.calib) a.calib += (t / KMAX * KMAX) * a.stride;
     finish_head(a, x + ((size_t)first * k + t * many + head - first) * DIM, head, t % KMAX, lane);
 }
 
@@ -587,8 +588,9 @@ template <int QUANT> __device__ __forceinline__ void kv_load_scale(const uint8_t
 }
 
 /* One page. LAST: the tokens' own page, of which query n sees rows 0 .. n's token. */
-template <int QUANT, bool LAST>
-__device__ __forceinline__ void attend_page(team &m, team_weights &shared, const uint8_t *keys, const uint8_t *values, int first, int lane) {
+template <int QUANT, bool LAST, bool CENTERED>
+__device__ __forceinline__ void attend_page(team &m, team_weights &shared, const uint8_t *keys, const uint8_t *values,
+                                            int first, int lane, const mean_lane &mean, const rotation *turn) {
     enum { ROWS = NABI_ATT_ROWS };
     const int own = lane / ROWS, row = lane % ROWS;
     for (int r0 = 0; r0 < PAGE; r0 += ROWS) { /* not unrolled, which would double the registers for loads */
@@ -598,7 +600,10 @@ __device__ __forceinline__ void attend_page(team &m, team_weights &shared, const
             vb[r] = kv_load_codes<QUANT>(values, r0 + r, lane);
         float k[ROWS][4];
 #pragma unroll
-        for (int r = 0; r < ROWS; r++) kv_unpack_fast<QUANT>(kb[r], k[r]);
+        for (int r = 0; r < ROWS; r++) {
+            kv_unpack_fast<QUANT>(kb[r], k[r]);
+            if (CENTERED) add_mean(mean, k[r], turn[r0 + (r ^ row)], lane);
+        }
 #pragma unroll
         for (int b = 0; b < SETS; b++) {
             float score = sum_scores<32>(m.q[b], k, 0) * 0.088388347648318440550f;
@@ -646,7 +651,7 @@ __device__ __forceinline__ void attend_page(team &m, team_weights &shared, const
     }
 }
 
-/* attention_kernel for the CHUNK tokens of one page, a.seen .. a.seen + CHUNK - 1. ATT_CREWS neighbouring
+/* attention_kernel for the CHUNK tokens of one page, a.seen .. a.seen + CHUNK - 1. Neighbouring
  * blocks have a share of the pages of one key head, and a warp TEAM of the SHARE * CHUNK queries that read
  * them: query n is head n / CHUNK of token n % CHUNK. The compiler gets as many registers as let blocks of
  * ATT_ON_SM threads in all run on an SM; without that it takes more, and fewer warps run. */
@@ -655,15 +660,21 @@ enum { ATT_CREWS = 2, ATT_ON_SM = 320 }; /* 480 makes it spill */
 #else
 enum { ATT_CREWS = 2, ATT_ON_SM = 480 };
 #endif
-constexpr int attention_threads(int share) { return 32 * share * CHUNK / TEAM / ATT_CREWS; }
-template <int SHARE, int QUANT>
-__global__ void __launch_bounds__(attention_threads(SHARE), ATT_ON_SM / attention_threads(SHARE))
+/* The rotated mean needs two more float4 vectors and the current turn. Give
+ * each centered block a single query head so even five-way GQA fits eight warps. */
+__host__ __device__ constexpr int attention_crews(int share, bool centered) { return centered ? share : ATT_CREWS; }
+constexpr int attention_threads(int share, bool centered) {
+    return 32 * share * CHUNK / TEAM / attention_crews(share, centered);
+}
+template <int SHARE, int QUANT, bool CENTERED = false>
+__global__ void __launch_bounds__(attention_threads(SHARE, CENTERED), (CENTERED ? 256 : ATT_ON_SM) / attention_threads(SHARE, CENTERED))
 attention_wide_kernel(attention_args a) {
-    enum { WARPS = SHARE * CHUNK / TEAM / ATT_CREWS };
+    enum { CREWS = attention_crews(SHARE, CENTERED), WARPS = SHARE * CHUNK / TEAM / CREWS };
     __shared__ team_weights shared[WARPS];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, own = lane / NABI_ATT_ROWS;
-    const int unit = blockIdx.x / ATT_CREWS, part = unit % a.parts, kv_head = unit / a.parts, pages = a.seen / PAGE + 1;
-    const int first = (blockIdx.x % ATT_CREWS * WARPS + warp) * TEAM;
+    const int unit = blockIdx.x / CREWS, part = unit % a.parts, kv_head = unit / a.parts, pages = a.seen / PAGE + 1;
+    const int first = (blockIdx.x % CREWS * WARPS + warp) * TEAM;
+    const mean_lane mean = CENTERED ? load_mean(a, kv_head, lane) : mean_lane{};
     auto output = [&](int n) { return (size_t)(n % CHUNK) * a.kv.heads + kv_head * SHARE + n / CHUNK; };
     team m;
     m.total = 0;
@@ -681,11 +692,13 @@ attention_wide_kernel(attention_args a) {
     const size_t block = kv_block(QUANT);
     const int end = pages * (part + 1) / a.parts;
     for (int v = pages * part / a.parts; v < end; v++) {
-        const uint8_t *keys = (const uint8_t *)(a.kv.data + a.pages[v] * a.kv.frame) +
+        const uint32_t page_id = a.pages[v];
+        const uint8_t *keys = (const uint8_t *)(a.kv.data + (uint16_t)page_id * a.kv.frame) +
                               ((size_t)a.layer * 2 * a.kv.kv_heads + kv_head) * block;
         const uint8_t *values = keys + a.kv.kv_heads * block;
-        if (v + 1 < pages) attend_page<QUANT, false>(m, shared[warp], keys, values, first, lane);
-        else attend_page<QUANT, true>(m, shared[warp], keys, values, first, lane);
+        const rotation *turn = CENTERED ? a.turn + (page_id >> 16) * PAGE : nullptr;
+        if (v + 1 < pages) attend_page<QUANT, false, CENTERED>(m, shared[warp], keys, values, first, lane, mean, turn);
+        else attend_page<QUANT, true, CENTERED>(m, shared[warp], keys, values, first, lane, mean, turn);
     }
 #pragma unroll
     for (int n = 0; n < TEAM; n++) {

@@ -74,6 +74,43 @@ int nabi_kvq_score(const nabi_kvq_query *q, const void *page, size_t n, float fa
 int nabi_kvq_accumulate(nabi_kvq_format format, size_t dim, const void *page, size_t n,
                         const float *weight, float *out);
 
+/* ---- PRO-KV: keys centered before RoPE ------------------------------------- */
+
+/* Keys of one layer and head share a large mean before RoPE. RoPE turns it by an angle that
+ * depends on the position, so afterwards it can no longer be seen as a common offset, and it
+ * widens the range that the 4-bit codes must span. PRO-KV stores R(p) (k - mean) and gives
+ * the score back what was taken out, in floating point:
+ *
+ *     <q, R(p) k> = <q, R(p) (k - mean)> + <q, R(p) mean>
+ *
+ * This is exact for any mean, so a poor mean costs precision but never adds a bias. It works
+ * with every key format that takes a rotated key. Channel i pairs with i + dim/2.
+ *
+ * The mean comes from the first NABI_KVQ_MEAN_TOKENS keys, kept as binary16. */
+#ifndef NABI_KVQ_MEAN_WINDOW
+#define NABI_KVQ_MEAN_WINDOW 16
+#endif
+enum { NABI_KVQ_MEAN_TOKENS = NABI_KVQ_MEAN_WINDOW };
+
+/* cos then sin of pos * inv_freq[dim/2]. */
+void nabi_kvq_turn(size_t dim, size_t pos, const float *inv_freq, float *turn);
+
+/* x[dim] = R(pos) x */
+void nabi_kvq_rotate(size_t dim, const float *turn, float *x);
+
+/* mean[dim] of n keys before RoPE, key t at keys + t * stride (in elements). Returns 0, or
+ * -1 if n is 0 or the mean is not finite. */
+int nabi_kvq_mean_fit(size_t dim, size_t n, const uint16_t *keys, size_t stride, float *mean);
+
+/* key[dim] -= mean[dim], before RoPE */
+void nabi_kvq_mean_remove(size_t dim, const float *mean, float *key);
+
+/* A rotated query prepared for nabi_kvq_mean_score(); probe[dim] must not overlap query. */
+void nabi_kvq_mean_probe(size_t dim, const float *mean, const float *query, float *probe);
+
+/* <query, R(pos) mean> for the position of turn. Every build gives the same bits. */
+float nabi_kvq_mean_score(size_t dim, const float *probe, const float *turn);
+
 /* ---- Memory plan ----------------------------------------------------------- */
 
 typedef struct {

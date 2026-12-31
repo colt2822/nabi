@@ -505,6 +505,8 @@ def auto_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv_quant
 def tune_args(tune):
     """The settings as options of nabi_run.py and nabi_serve.py."""
     out = ["--backend", tune["backend"], "--kv-quant", tune["kv_quant"]]
+    if tune.get("pro_kv"):
+        out.append("--pro-kv")
     if tune["vram_target_gb"] is not None:
         out += ["--vram-target-gb", f"{tune['vram_target_gb']:g}"]
     return out + ["--spec"] * bool(tune["spec"])
@@ -540,6 +542,7 @@ def prepare(a):
         raise UxError("No model given.", f"nabi {a.command} qwen3-14b, or nabi {a.command} --mock to try it without a model.")
     name, path = resolve_model(a.model)
     tune = auto_tune(name, path, backend=a.backend, vram_target_gb=a.vram_target_gb, kv_quant=a.kv_quant, spec=not a.no_spec)
+    tune["pro_kv"] = a.pro_kv
     for note in tune["notes"]:
         say(f"note: {note}")
     return name, path, tune
@@ -945,6 +948,7 @@ def parse_args(argv):
         p.add_argument("--no-think", action="store_true", help="answer without reasoning first")
         p.add_argument("--backend", choices=("cpu", "cuda"), help="default: the GPU if the model fits")
         p.add_argument("--kv-quant", choices=("fp16", "q8", "q4"), help="KV cache format (default q8)")
+        p.add_argument("--pro-kv", action="store_true", help="center Q8 or Q4 keys before RoPE and retain calibration in vaults")
         p.add_argument("--vram-target-gb", type=float, help="GPU memory limit (default: what is free, less a reserve)")
         p.add_argument("--no-spec", action="store_true", help="no speculative decoding")
 
@@ -962,6 +966,8 @@ def parse_args(argv):
         a = ap.parse_args(argv)
     if a.command in ("run", "serve") and a.vram_target_gb is not None and not 0 <= a.vram_target_gb < 1e9:
         ap.error("--vram-target-gb is out of range")
+    if a.command in ("run", "serve") and a.pro_kv and (a.mock or a.kv_quant == "fp16"):
+        ap.error("--pro-kv needs a real model with --kv-quant q8 or q4")
     if extra and a.command not in ("run", "serve"):
         ap.error("only run and serve take options after --")
     a.extra = extra

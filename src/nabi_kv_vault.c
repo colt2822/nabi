@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "nabi_kv_vault.h"
+#include "nabi_kv_quant.h"
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -24,8 +25,16 @@ static const struct { const char *name, *flag; uint32_t row; } formats[] = {
 };
 enum { FORMATS = sizeof formats / sizeof *formats };
 
+static uint32_t base_format(uint32_t kv_quant) { return kv_quant & ~NABI_VAULT_PRO; }
+static int is_pro(uint32_t kv_quant) { return (kv_quant & NABI_VAULT_PRO) != 0; }
+
 static int format_mismatch(char *err, size_t len, uint32_t file, uint32_t engine) {
-    if (file >= FORMATS || engine >= FORMATS)
+    const uint32_t f = base_format(file), e = base_format(engine);
+    if (f < FORMATS && e < FORMATS && (is_pro(file) || is_pro(engine)))
+        snprintf(err, len, "KV vault: kv_quant mismatch: file holds %s%s KV, engine uses %s%s; load it with --kv-quant %s %s",
+                 formats[f].name, is_pro(file) ? " PRO-KV" : "", formats[e].name, is_pro(engine) ? " PRO-KV" : "",
+                 formats[f].flag, is_pro(file) ? "--pro-kv" : "and without --pro-kv");
+    else if (file >= FORMATS || engine >= FORMATS)
         snprintf(err, len, "KV vault: kv_quant mismatch: file has kv_quant=%u, engine has kv_quant=%u", file, engine);
     else
         snprintf(err, len, "KV vault: kv_quant mismatch: file holds %s KV (kv_quant=%u), engine uses %s (kv_quant=%u); "
@@ -37,6 +46,12 @@ static size_t sum_bytes(const nabi_vault_shape *s) {
     return (size_t)s->kv_heads * s->dim * sizeof(float);
 }
 
+static size_t mean_bytes(const nabi_vault_header *h) {
+    if (!is_pro(h->shape.kv_quant)) return 0;
+    const size_t rows = h->pos < NABI_KVQ_MEAN_TOKENS ? h->pos : NABI_KVQ_MEAN_TOKENS;
+    return sizeof(nabi_vault_mean) + h->shape.layers * sum_bytes(&h->shape) + rows * h->shape.layers * sum_bytes(&h->shape) / 2;
+}
+
 /* Without tracked or host pages nothing was sketched, and the backends name different layers. */
 static nabi_vault_shape canonical(nabi_vault_shape s) {
     if (!s.mode) s.sketch_layer = 0;
@@ -45,9 +60,10 @@ static nabi_vault_shape canonical(nabi_vault_shape s) {
 
 static int layout(const nabi_vault_header *h) {
     const nabi_vault_shape *s = &h->shape;
-    return s->page_tokens == 16 && s->dim == 128 && s->kv_quant < FORMATS &&
+    return s->page_tokens == 16 && s->dim == 128 && base_format(s->kv_quant) < FORMATS &&
+           (!is_pro(s->kv_quant) || base_format(s->kv_quant)) &&
            s->layers && s->layers <= 65535 && s->kv_heads && s->kv_heads <= 65535 &&
-           s->page_bytes == (uint64_t)s->layers * 2 * s->kv_heads * 16 * formats[s->kv_quant].row &&
+           s->page_bytes == (uint64_t)s->layers * 2 * s->kv_heads * 16 * formats[base_format(s->kv_quant)].row &&
            h->pages <= NABI_KV_MAX_PAGES && h->pages == h->pos / 16 + !!(h->pos % 16);
 }
 
@@ -61,6 +77,10 @@ int nabi_vault_save(const char *path, const nabi_vault_view *v, nabi_vault_read_
                     void *ctx, char *err, size_t len) {
     nabi_vault_header h = *v->header;
     if (!layout(&h)) return invalid(err, len, "invalid layout");
+    const int pro = is_pro(h.shape.kv_quant);
+    nabi_vault_mean mean = {.window = NABI_KVQ_MEAN_TOKENS};
+    mean.rows = h.pos < mean.window ? (uint32_t)h.pos : mean.window;
+    if (pro && (!v->key_mean || !v->calib)) return invalid(err, len, "missing PRO-KV mean keys");
     memcpy(h.magic, magic, sizeof magic);
     h.version = 1;
     h.shape = canonical(h.shape);
@@ -79,6 +99,11 @@ int nabi_vault_save(const char *path, const nabi_vault_view *v, nabi_vault_read_
               put(f, v->table, h.pages * sizeof(nabi_kv_page), &crc) ||
               put(f, v->key_sum, sum_bytes(&h.shape), &crc) ||
               put(f, v->tokens, h.pos * 4, &crc);
+    if (!bad && pro) {
+        const size_t layer = sum_bytes(&h.shape);
+        bad = put(f, &mean, sizeof mean, &crc) || put(f, v->key_mean, h.shape.layers * layer, &crc) ||
+              put(f, v->calib, mean.rows * h.shape.layers * layer / 2, &crc);
+    }
     for (uint32_t i = 0; !bad && i < h.pages; i++)
         if (v->table[i].resident || v->table[i].in_host)
             bad = read_page(ctx, i, buf) || put(f, buf, h.shape.page_bytes, &crc);
@@ -130,6 +155,22 @@ int nabi_vault_map(const char *path, const nabi_vault_shape *shape, uint64_t cap
     v->table = (const void *)(h + 1);
     v->key_sum = (const void *)(v->table + h->pages);
     v->tokens = (const void *)(base + off - h->pos * 4);
+    if (is_pro(shape->kv_quant)) {
+        const size_t extra = mean_bytes(h), means = (size_t)shape->layers * shape->kv_heads * shape->dim;
+        why = "invalid PRO-KV mean keys";
+        if (extra > end - off) goto reject;
+        v->mean = (const void *)(base + off);
+        v->key_mean = (const void *)(v->mean + 1);
+        v->calib = (const void *)(v->key_mean + means);
+        off += extra;
+        if (v->mean->window != NABI_KVQ_MEAN_TOKENS || v->mean->reserved[0] || v->mean->reserved[1] ||
+            v->mean->rows != (h->pos < NABI_KVQ_MEAN_TOKENS ? h->pos : NABI_KVQ_MEAN_TOKENS)) goto reject;
+        for (size_t i = 0; i < means; i++)
+            if (!isfinite(v->key_mean[i])) goto reject;
+        for (size_t i = 0; i < v->mean->rows * means; i++)
+            if ((v->calib[i] & 0x7c00) == 0x7c00) goto reject;
+        why = "invalid page table or length";
+    }
     v->payload = base + off;
     for (size_t i = 0; i < h->pos; i++)
         if (v->tokens[i] >= shape->vocab) goto reject;
@@ -160,6 +201,8 @@ int nabi_vault_pack(const nabi_vault_view *v, uint64_t start, uint8_t *dst,
                     size_t bytes, char *err, size_t len) {
     const nabi_vault_header *h = v->header;
     const size_t page = h->shape.page_bytes;
+    if (is_pro(h->shape.kv_quant)) /* each document has its own mean */
+        return invalid(err, len, "PRO-KV documents cannot be mounted");
     if (!layout(h) || !h->pos || start > bytes / page * 16 || h->pos > bytes / page * 16 - start)
         return invalid(err, len, "expected a nonempty document within capacity");
     for (uint32_t i = 0; i < h->pages; ++i)

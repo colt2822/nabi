@@ -10,6 +10,7 @@
 #endif
 #include "nabi_run.h"
 #include "nabi_kv_vault.h"
+#include "nabi_kv_quant.h"
 #include "nabi_tiered.h"
 #include "nabi_3bit_cpu.h"
 #include "nabi_ngram.h"
@@ -45,7 +46,8 @@
 #define NABI_X86 0
 #endif
 
-enum { PAGE = NABI_KV_PAGE_TOKENS, BLOCK = 32, MAX_PARTS = 3 };
+enum { PAGE = NABI_KV_PAGE_TOKENS, BLOCK = 32, MAX_PARTS = 3, PRO = NABI_KVQ_MEAN_TOKENS };
+_Static_assert(PRO > 0 && (int)PRO <= PAGE, "PRO-KV rewrites its window in the first page");
 
 static void set_error(char *err, size_t len, const char *fmt, ...) {
     if (!err || !len) return;
@@ -264,7 +266,7 @@ struct nabi_run {
 
     size_t hidden, inter, heads, kv_heads, dim, att, kv, max_seq, max_pages, kv_row;
     float eps;
-    int hadamard, threads, host_tier, three, scales;
+    int hadamard, threads, host_tier, three, scales, pro;
     unsigned sketch_layer;
     nabi_isa isa;
     const vector_ops *ops;
@@ -292,6 +294,13 @@ struct nabi_run {
     int8_t *codes;
     float *ax, *inv_freq, *cos, *sin, *x, *h, *n, *qv, *kvec, *vvec, *out, *g, *u;
     float *key_sum, *query_sum; /* [kv] for the sketches */
+    /* PRO-KV. While pos < PRO rows are not centered; the token that fills the window fits the
+     * mean of each layer and stores the window again. Going back below PRO undoes that, so
+     * the cache depends only on the tokens in it, not on batches, drafts or rewinds. */
+    float *key_mean;  /* [layers][kv], zeros while pos < PRO */
+    uint16_t *calib;  /* [PRO][layers][kv]: keys before RoPE */
+    float *turn;      /* [max_seq][dim]: cos, sin of each position */
+    float *probe;     /* [heads][dim] */
     struct candidate { float logit; uint32_t id; } *cand;
     float *logits;
     /* Version 3 prefill batch, k <= NABI3_KMAX. */
@@ -344,6 +353,12 @@ static uint64_t place(nabi_run *r, uint8_t *base) {
     r->u = take(base, &used, r->inter * f);
     r->key_sum = take(base, &used, r->kv * f);
     r->query_sum = take(base, &used, r->kv * f);
+    if (r->pro) {
+        r->key_mean = take(base, &used, r->s.n_layers * r->kv * f);
+        r->calib = take(base, &used, PRO * r->s.n_layers * r->kv * sizeof(uint16_t));
+        r->turn = take(base, &used, r->max_seq * r->dim * f);
+        r->probe = take(base, &used, r->heads * r->dim * f);
+    }
     r->cand = take(base, &used, r->s.vocab * sizeof *r->cand);
     r->logits = take(base, &used, r->s.vocab * f);
     return used;
@@ -382,6 +397,8 @@ static const char *configure(nabi_run *r, const nabi_run_shape *s) {
     if (s->kv_dtype != NABI_DTYPE_F16 && s->kv_dtype != NABI_DTYPE_F32 && s->kv_dtype != NABI_DTYPE_Q8_0 &&
         s->kv_dtype != NABI_DTYPE_Q4_0)
         return "unsupported KV dtype";
+    if (s->pro_kv && s->kv_dtype != NABI_DTYPE_Q4_0 && s->kv_dtype != NABI_DTYPE_Q8_0)
+        return "PRO-KV needs a Q8_0 or Q4_0 KV cache";
     if ((s->kv_dtype == NABI_DTYPE_Q8_0 || s->kv_dtype == NABI_DTYPE_Q4_0) &&
         (s->head_dim % BLOCK || s->head_dim > 512))
         return "quantized KV needs head_dim a multiple of 32, at most 512";
@@ -393,6 +410,7 @@ static const char *configure(nabi_run *r, const nabi_run_shape *s) {
         return "max_seq is above the max_positions of the model";
 
     r->s = *s;
+    r->pro = s->pro_kv != 0;
     if (!s->head_dtype) r->s.embed_on_host = 0; /* a tied table is also the head */
     r->hidden = s->hidden;
     r->inter = s->intermediate;
@@ -553,16 +571,49 @@ static size_t kv_offset(const nabi_run *r, unsigned l, int value, size_t head) {
     return (((size_t)l * 2 + (size_t)value) * r->kv_heads + head) * PAGE * r->kv_row;
 }
 
-static int kv_store(const nabi_run *r, size_t offset, const float *x) {
-    /* The page of r->pos, which is not always pages-1: a later token in the same
+static int kv_store(const nabi_run *r, size_t pos, size_t offset, const float *x) {
+    /* The page of pos, which is not always pages-1: a later token in the same
      * batch may already have opened the next page. */
-    const size_t page = r->pos / PAGE;
+    const size_t page = pos / PAGE;
     uint8_t *dst = r->frames + (size_t)r->slot[page].frame * r->mem.kv_page + offset +
-                   r->pos % PAGE * r->kv_row;
+                   pos % PAGE * r->kv_row;
     if (r->s.kv_dtype == NABI_DTYPE_Q4_0) return nabi_q4_0_quantize(x, r->dim, dst);
     if (r->s.kv_dtype == NABI_DTYPE_Q8_0) return nabi_q8_0_quantize(x, r->dim, dst);
     if (r->s.kv_dtype == NABI_DTYPE_F16) r->ops->store16(x, (uint16_t *)(void *)dst, r->dim);
     else memcpy(dst, x, r->dim * sizeof *x);
+    return 0;
+}
+
+static uint16_t *calib_of(const nabi_run *r, size_t t, unsigned l) {
+    return r->calib + (t * r->s.n_layers + l) * r->kv;
+}
+
+/* Store the first n <= PRO keys of a layer again, centered or not. */
+static int pro_encode(const nabi_run *r, unsigned l, size_t n, int centered) {
+    float key[512]; /* configure() bounds dim for quantized KV */
+    for (size_t t = 0; t < n; t++)
+        for (size_t j = 0; j < r->kv_heads; j++) {
+            const uint16_t *from = calib_of(r, t, l) + j * r->dim;
+            for (size_t i = 0; i < r->dim; i++) key[i] = nabi_f16_to_f32(from[i]);
+            if (centered) nabi_kvq_mean_remove(r->dim, r->key_mean + (l * r->kv_heads + j) * r->dim, key);
+            nabi_kvq_rotate(r->dim, r->turn + t * r->dim, key);
+            if (kv_store(r, t, kv_offset(r, l, 0, j), key)) return -1;
+        }
+    return 0;
+}
+
+static int pro_fit(nabi_run *r, unsigned l) {
+    for (size_t j = 0; j < r->kv_heads; j++)
+        if (nabi_kvq_mean_fit(r->dim, PRO, calib_of(r, 0, l) + j * r->dim, r->s.n_layers * r->kv,
+                              r->key_mean + (l * r->kv_heads + j) * r->dim)) return -1;
+    return pro_encode(r, l, PRO, 1);
+}
+
+/* The cache now holds n < PRO positions of one that was centered. */
+static int pro_undo(nabi_run *r, size_t n) {
+    for (unsigned l = 0; l < r->s.n_layers; l++)
+        if (pro_encode(r, l, n, 0)) return -1;
+    memset(r->key_mean, 0, r->s.n_layers * r->kv * sizeof(float));
     return 0;
 }
 
@@ -578,6 +629,8 @@ static void attend(const nabi_run *r, unsigned l, size_t j) {
     float *page_sum = r->page_sum + j * r->mem.kv_frames;
     uint8_t qrow[34 * 16];
     if (q8 || q4) nabi_q8_0_quantize(query, d, qrow);
+    const float *probe = r->pro && r->pos >= PRO ? r->probe + j * d : NULL;
+    if (probe) nabi_kvq_mean_probe(d, r->key_mean + (l * r->kv_heads + group) * d, query, r->probe + j * d);
 
     float max = -INFINITY, total = 0;
     size_t t = 0;
@@ -593,6 +646,7 @@ static void attend(const nabi_run *r, unsigned l, size_t j) {
                         : q8 ? nabi_q8_0_dot(r->isa, qrow, k, d)
                         : half ? r->ops->dot16(query, (const uint16_t *)(const void *)k, d)
                                : r->ops->dot(query, (const float *)(const void *)k, d);
+            if (probe) dot += nabi_kvq_mean_score(d, probe, r->turn + (page * PAGE + i) * d);
             score[t] = dot * scale;
             if (score[t] > max) max = score[t];
         }
@@ -631,8 +685,16 @@ static int attention(nabi_run *r, unsigned l) {
         float *key = r->kvec + j * d;
         if (w->norm[NORM_K]) rms_norm(key, w->norm[NORM_K], d, r->eps, key);
         if (sketch) axpy_scalar(1, key, r->key_sum + j * d, d);
+        if (r->pro && r->pos < PRO) { /* what pro_encode() will read */
+            uint16_t *half = calib_of(r, r->pos, l) + j * d;
+            r->ops->store16(key, half, d);
+            for (size_t i = 0; i < d; i++) key[i] = nabi_f16_to_f32(half[i]);
+        } else if (r->pro) {
+            nabi_kvq_mean_remove(d, r->key_mean + (l * r->kv_heads + j) * d, key);
+        }
         rope(r, key);
-        if (kv_store(r, kv_offset(r, l, 0, j), key) || kv_store(r, kv_offset(r, l, 1, j), r->vvec + j * d))
+        if (kv_store(r, r->pos, kv_offset(r, l, 0, j), key) ||
+            kv_store(r, r->pos, kv_offset(r, l, 1, j), r->vvec + j * d))
             return fail(r, "non-finite key or value");
     }
     for (size_t j = 0; j < r->heads; j++) {
@@ -643,6 +705,7 @@ static int attention(nabi_run *r, unsigned l) {
     }
     PARALLEL_FOR(r->threads)
     for (long j = 0; j < (long)r->heads; j++) attend(r, l, (size_t)j);
+    if (r->pro && r->pos + 1 == PRO && pro_fit(r, l)) return fail(r, "non-finite key");
 
     if (!r->hook) return 0;
     const float part = 1.0f / (float)(r->heads * r->s.n_layers);
@@ -1576,7 +1639,7 @@ nabi_run *nabi_run_open(const nabi_run_options *o, char *err, size_t len) {
         r->embed.dtype, tied ? 0 : r->head.dtype, o->kv_dtype ? o->kv_dtype : NABI_DTYPE_F16,
         o->embed_on_host != 0, h->max_positions, o->kv_budget_bytes, o->max_seq,
         (h->flags & NABI_FILE_NO_QK_NORM) != 0,
-        moe ? h->num_experts : 0, moe ? h->num_experts_per_tok : 0, moe ? h->moe_intermediate : 0};
+        moe ? h->num_experts : 0, moe ? h->num_experts_per_tok : 0, moe ? h->moe_intermediate : 0, o->pro_kv};
     const char *why = configure(r, &shape);
     if (why) {
         set_error(err, len, "%s", why);
@@ -1709,6 +1772,8 @@ nabi_run *nabi_run_open(const nabi_run_options *o, char *err, size_t len) {
             goto bad;
         }
     }
+    if (r->pro)
+        for (size_t p = 0; p < r->max_seq; p++) nabi_kvq_turn(r->dim, p, r->inv_freq, r->turn + p * r->dim);
     nabi_run_reset(r);
     if (find_layers(r, err, len)) goto bad;
     if (o->backend && open_backend(r, o->backend, err, len)) goto bad;
@@ -1725,6 +1790,7 @@ void nabi_run_reset(nabi_run *r) {
         r->free_frame[i] = (int32_t)(r->mem.kv_frames - 1 - i); /* frame 0 is handed out first */
     memset(&r->stats, 0, sizeof r->stats);
     memset(r->x, 0, r->hidden * sizeof(float));
+    if (r->pro) memset(r->key_mean, 0, r->s.n_layers * r->kv * sizeof(float));
     r->failed = 0;
     r->err[0] = 0;
 }
@@ -1735,13 +1801,15 @@ int nabi_run_copy_prefix(nabi_run *dst, const nabi_run *src, uint64_t n) {
     else if (src->failed) why = "the source of the KV prefix has failed";
     else if (n > src->pos) why = "the KV prefix is longer than its source";
     else if (memcmp(nabi_run_info(dst), nabi_run_info(src), sizeof(nabi_file_header)) ||
-             dst->s.kv_dtype != src->s.kv_dtype || dst->mem.kv_page != src->mem.kv_page)
+             dst->s.kv_dtype != src->s.kv_dtype || dst->mem.kv_page != src->mem.kv_page ||
+             dst->pro != src->pro)
         why = "the KV prefix belongs to another model or KV format";
     if (why) {
         set_error(dst->err, sizeof dst->err, "%s", why);
         return NABI_RUN_ERROR;
     }
     const size_t pages = (size_t)(n / PAGE + (n % PAGE != 0));
+    const int undo = dst->pro && src->pos >= PRO && n < PRO;
     if (n > dst->max_seq || pages > dst->mem.kv_frames || pages > dst->max_pages) return NABI_RUN_KV_FULL;
     if (dst == src) { /* attention ignores the rows after pos until they are overwritten */
         while (dst->pages > pages) {
@@ -1765,9 +1833,14 @@ int nabi_run_copy_prefix(nabi_run *dst, const nabi_run *src, uint64_t n) {
             open_page(dst); /* cannot fail: the frames were counted */
             memcpy(frame_of(dst, p), frame_of(src, p), dst->mem.kv_page);
         }
+        if (dst->pro) {
+            memcpy(dst->calib, src->calib, (n < PRO ? (size_t)n : PRO) * dst->s.n_layers * dst->kv * sizeof *dst->calib);
+            memcpy(dst->key_mean, src->key_mean, dst->s.n_layers * dst->kv * sizeof *dst->key_mean);
+        }
     }
     for (size_t p = 0; p < pages; p++) dst->info[p].complete = (p + 1) * PAGE <= n;
     dst->pos = (size_t)n;
+    if (undo && pro_undo(dst, (size_t)n)) return fail(dst, "non-finite key");
     memset(dst->x, 0, dst->hidden * sizeof(float));
     return NABI_RUN_OK;
 }
@@ -1991,7 +2064,7 @@ static void vault_shape(const nabi_run *r, nabi_vault_shape *s) {
     s->kv_heads = r->s.kv_heads;
     s->dim = (uint32_t)r->dim;
     s->vocab = r->s.vocab;
-    s->kv_quant = (uint32_t)quant;
+    s->kv_quant = (uint32_t)quant | (r->pro ? NABI_VAULT_PRO : 0);
     s->page_tokens = VAULT_PAGE;
     s->page_bytes = (uint64_t)r->s.n_layers * 2 * r->kv_heads * vault_block(quant);
     s->mode = (r->hook != NULL) | (r->host_tier ? 2u : 0u);
@@ -2118,7 +2191,8 @@ int nabi_run_vault_save(nabi_run *r, const char *path) {
         /* 16-token pages do not share the CPU sketch of a 64-token page. */
         if (!table[i].complete || (i + 1) * VAULT_PAGE % PAGE) table[i].sketch = 0;
     }
-    nabi_vault_view v = {&h, table, r->key_sum, r->history, NULL, 0};
+    const nabi_vault_view v = {.header = &h, .table = table, .key_sum = r->key_sum, .tokens = r->history,
+                               .key_mean = r->key_mean, .calib = r->calib};
     const int rc = nabi_vault_save(path, &v, vault_read, r, r->err, sizeof r->err);
     free(table);
     return rc;
@@ -2175,6 +2249,10 @@ static int vault_restore(nabi_run *r, const nabi_vault_view *v) {
     r->pos = (size_t)v->header->pos;
     if (r->pos) memcpy(r->history, v->tokens, r->pos * sizeof *r->history);
     if (v->key_sum) memcpy(r->key_sum, v->key_sum, r->kv * sizeof(float));
+    if (r->pro) {
+        memcpy(r->key_mean, v->key_mean, r->s.n_layers * r->kv * sizeof(float));
+        memcpy(r->calib, v->calib, v->mean->rows * r->s.n_layers * r->kv * sizeof *r->calib);
+    }
     list_visible(r);
     return 0;
 }

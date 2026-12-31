@@ -136,7 +136,7 @@ typedef struct {
     const char *model, *prompt, *ppl, *tokenizer, *tokenizer_data;
     uint64_t max_tokens, threads, max_seq, hot_tokens;
     double kv_budget_mb, vram_target_gb;
-    int bench, stats, json, cuda, spec, self_spec, kv_quant, chat;
+    int bench, stats, json, cuda, spec, self_spec, kv_quant, pro_kv, chat;
     const char *cuda_lib, *vault_save, *vault_load;
     nabi_run_sampler sampler;
 } options;
@@ -150,6 +150,7 @@ static const char USAGE[] =
     "  --backend cpu|cuda     v1, v3 and v4 MoE on either backend (default: cpu)\n"
     "  --cuda-lib PATH        override libnabi_cuda.so beside the executable\n"
     "  --kv-quant fp16|q8|q4  KV storage (default fp16); q4 is 3.56x smaller than fp16\n"
+    "  --pro-kv               center the keys of a q8 or q4 cache before RoPE\n"
     "  --kv-vault-save PATH   save prompt KV before the last token\n"
     "  --kv-vault-load PATH   restore a matching prompt prefix\n"
     "  --self-spec            draft with the outer half of CPU v3/v4 blocks\n"
@@ -209,10 +210,10 @@ static int parse_real(const char *name, const char *s, double max, double *out) 
 /* 0: go on; 1: help was printed; -1: wrong usage */
 static int parse_options(int argc, char **argv, options *o) {
     enum { MODEL = 1, PROMPT, PPL, MAX_TOKENS, BENCH, STATS, JSON, KV_BUDGET, VRAM_TARGET, THREADS, TOKENIZER, TOKENIZER_DATA,
-           TEMPERATURE, TOP_P, TOP_K, SEED, BACKEND, SPEC, SELF_SPEC, CUDA_LIB, KV_QUANT, VAULT_SAVE, VAULT_LOAD, MAX_SEQ, HOT_TOKENS, CHAT, HELP };
+           TEMPERATURE, TOP_P, TOP_K, SEED, BACKEND, SPEC, SELF_SPEC, CUDA_LIB, KV_QUANT, PRO_KV, VAULT_SAVE, VAULT_LOAD, MAX_SEQ, HOT_TOKENS, CHAT, HELP };
     static const struct option LONG[] = {
         {"model", 1, NULL, MODEL}, {"backend", 1, NULL, BACKEND}, {"spec", 0, NULL, SPEC},
-        {"self-spec", 0, NULL, SELF_SPEC}, {"kv-quant", 1, NULL, KV_QUANT},
+        {"self-spec", 0, NULL, SELF_SPEC}, {"kv-quant", 1, NULL, KV_QUANT}, {"pro-kv", 0, NULL, PRO_KV},
         {"kv-vault-save", 1, NULL, VAULT_SAVE}, {"kv-vault-load", 1, NULL, VAULT_LOAD},
         {"cuda-lib", 1, NULL, CUDA_LIB}, {"max-seq", 1, NULL, MAX_SEQ}, {"hot-tokens", 1, NULL, HOT_TOKENS},
         {"nabi", 1, NULL, MODEL}, {"prompt", 1, NULL, PROMPT}, {"max-tokens", 1, NULL, MAX_TOKENS},
@@ -240,6 +241,7 @@ static int parse_options(int argc, char **argv, options *o) {
             o->kv_quant = !strcmp(optarg, "q8") ? NABI_CUDA_KV_Q8 : !strcmp(optarg, "q4") ? NABI_CUDA_KV_Q4 : NABI_CUDA_KV_F16;
             if (!o->kv_quant && strcmp(optarg, "fp16")) bad = complain("--kv-quant must be fp16, q8 or q4");
             break;
+        case PRO_KV: o->pro_kv = 1; break;
         case VAULT_SAVE: o->vault_save = optarg; break;
         case VAULT_LOAD: o->vault_load = optarg; break;
         case SELF_SPEC: o->self_spec = 1; break;
@@ -282,6 +284,8 @@ static int parse_options(int argc, char **argv, options *o) {
     if (!bad && o->self_spec && (o->cuda || o->spec))
         bad = complain("--self-spec requires CPU v3/v4 and cannot be combined with --spec");
     if (o->self_spec) o->spec = 1;
+    if (!bad && o->pro_kv && !o->kv_quant)
+        bad = complain("--pro-kv requires --kv-quant q8 or q4");
     if (!bad && o->hot_tokens && (!o->cuda || o->spec))
         bad = complain("--hot-tokens requires --backend cuda and cannot be combined with --spec");
     if (!bad && o->hot_tokens && (o->hot_tokens < 64 || o->hot_tokens % NABI_CUDA_PAGE_TOKENS))
@@ -557,6 +561,7 @@ typedef struct {
     API(reset);
     API(error);
     API(plan_panels);
+    API(pro_kv_window);
     API(step);
     API(vault_save);
     API(vault_load);
@@ -584,6 +589,7 @@ static int load_cuda(cuda_api *g, const options *o) {
     if (o->ppl) LOAD(reset);
     LOAD(error);
     LOAD(plan_panels);
+    if (o->pro_kv) LOAD(pro_kv_window); /* an older library would silently ignore the option */
     LOAD(step);
     if (o->vault_save) LOAD(vault_save);
     if (o->vault_load) LOAD(vault_load);
@@ -618,7 +624,7 @@ static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, nabi_fil
         .embed_dtype = embed ? embed->dtype : 0, .head_dtype = NABI_DTYPE_Q8_0,
         .kv_dtype = o->kv_quant == NABI_CUDA_KV_Q4 ? NABI_DTYPE_Q4_0 : o->kv_quant ? NABI_DTYPE_Q8_0 : NABI_DTYPE_F16,
         .max_positions = h->max_positions, .kv_budget_bytes = (uint64_t)llround(o->kv_budget_mb * 1e6),
-        .max_seq = o->max_seq, .no_qk_norm = (h->flags & NABI_FILE_NO_QK_NORM) != 0
+        .max_seq = o->max_seq, .no_qk_norm = (h->flags & NABI_FILE_NO_QK_NORM) != 0, .pro_kv = o->pro_kv
     };
     if (h->version == NABI_FILE_VERSION_MOE) {
         shape.num_experts = h->num_experts;
@@ -626,7 +632,7 @@ static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, nabi_fil
         shape.moe_intermediate = h->moe_intermediate;
     }
     nabi_file_close(f);
-    nabi_cuda_vram v;
+    nabi_cuda_vram v = {0};
     const uint64_t positions = shape.max_positions;
     if (o->hot_tokens) {
         if (!shape.max_seq) shape.max_seq = positions ? positions : o->hot_tokens;
@@ -644,6 +650,7 @@ static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, nabi_fil
     if (!shape.kv_budget_bytes || g->plan_panels(&shape, dtype, vram_budget, 0, o->hot_tokens ? 2 : 0, &v))
         return complain("CUDA: unsupported model or insufficient VRAM or --kv-budget-mb for one page");
     nabi_cuda_options config = {.path = o->model, .device = 0, .vram_budget = v.total, .kv_quant = o->kv_quant,
+                                .pro_kv = o->pro_kv,
                                 .max_seq = shape.max_seq, .hot_tokens = (uint32_t)o->hot_tokens,
                                 .host_tier = o->hot_tokens != 0, .track_pages = o->hot_tokens != 0,
                                 .sketch_layer = o->hot_tokens ? shape.n_layers / 2 : 0};
@@ -803,6 +810,7 @@ static void json_model(const options *o, const nabi_file_header *h) {
     printf(",\"version\":%u,\"bits_per_weight\":%g,\"backend\":\"%s\",\"kv_quant\":\"%s\"",
            h->version, 8.0 * h->panel_bytes / h->panel_rows / h->panel_cols, o->cuda ? "cuda" : "cpu",
            o->kv_quant == NABI_CUDA_KV_Q4 ? "q4" : o->kv_quant == NABI_CUDA_KV_Q8 ? "q8" : "fp16");
+    printf(",\"pro_kv\":%s", o->pro_kv ? "true" : "false");
     if (h->version == NABI_FILE_VERSION_MOE)
         printf(",\"num_experts\":%u,\"num_experts_per_tok\":%u,\"moe_intermediate\":%u",
                h->num_experts, h->num_experts_per_tok, h->moe_intermediate);
@@ -1037,7 +1045,8 @@ int main(int argc, char **argv) {
                                          .max_seq = o.max_seq, .kv_dtype = o.kv_quant == 2 ? NABI_DTYPE_Q4_0
                                                      : o.kv_quant     ? NABI_DTYPE_Q8_0
                                                                       : 0,
-                                         .isa = -1, .threads = (int32_t)o.threads};
+                                         .isa = -1, .threads = (int32_t)o.threads,
+                                         .pro_kv = (uint32_t)o.pro_kv};
             r = nabi_run_open(&ro, err, sizeof err);
             if (r) result = run(&o, &tok, r);
             else result = model_error(o.model, err);

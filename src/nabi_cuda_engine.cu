@@ -59,6 +59,7 @@ int blocks_for(size_t threads, int block) { return (int)((threads + block - 1) /
 struct dims {
     size_t layers, hidden, inter, heads, kv_heads, att, kv, vocab, widest;
     size_t experts, top_k, expert_inter; /* 0 in a dense model; inter = top_k * expert_inter */
+    size_t turns; /* PRO-KV: RoPE table length, including the last page's masked rows */
 };
 
 /* Sizes stick at 2^64 - 1 instead of wrapping, so that a sum too large to hold never looks small. */
@@ -91,6 +92,9 @@ struct buffers {
     int *routed;         /* [k] blocks of router_kernel that are done; 0 between launches */
     float *result; /* mass[frames], then the sketch vectors */
     sampled *picked;
+    float *key_mean;
+    __half *calib;
+    rotation *turn;
 };
 
 size_t step_bytes(const dims &d, size_t frames) {
@@ -124,6 +128,11 @@ void place(arena &a, const dims &d, size_t frames, int track, int overlay, bool 
     b->logits = a.take<float>(KMAX * d.vocab);
     b->result = track ? a.take<float>(result_floats(d, frames, track)) : nullptr;
     b->picked = a.take<sampled>(KMAX);
+    if (d.turns) {
+        b->key_mean = a.take<float>(d.layers * d.kv);
+        b->calib = a.take<__half>(PRO * d.layers * d.kv);
+        b->turn = a.take<rotation>(d.turns);
+    }
 }
 
 bool supported_share(uint32_t s) { return s == 1 || s == 2 || s == 4 || s == 5 || s == 8; }
@@ -147,6 +156,13 @@ int make_dims(const nabi_run_shape *s, dims *d) {
     d->heads = s->heads, d->kv_heads = s->kv_heads, d->vocab = s->vocab;
     d->att = d->heads * DIM, d->kv = d->kv_heads * DIM;
     d->widest = std::max(std::max(d->hidden, d->inter), d->att);
+    d->turns = 0;
+    if (s->pro_kv) {
+        if (s->kv_dtype != NABI_DTYPE_Q8_0 && s->kv_dtype != NABI_DTYPE_Q4_0) return -1;
+        const size_t limit = (size_t)NABI_KV_MAX_PAGES * PAGE;
+        const size_t n = std::min<uint64_t>(limit, s->max_seq ? s->max_seq : s->max_positions ? s->max_positions : limit);
+        d->turns = (n + PAGE - 1) / PAGE * PAGE;
+    }
     return 0;
 }
 
@@ -473,15 +489,17 @@ void decode_row(uint32_t dtype, const uint8_t *p, size_t cols, float *y) {
     }
 }
 
-template <int QUANT>
+template <int QUANT, bool CENTERED = false>
 void launch_attention(const attention_args &a, cudaStream_t stream) {
+    if constexpr (QUANT && !CENTERED)
+        if (a.mean) return launch_attention<QUANT, true>(a, stream);
     const int blocks = blocks_for((size_t)a.k * a.kv.kv_heads * a.parts, BLOCK / 32);
     switch (a.kv.heads / a.kv.kv_heads) {
-    case 1: attention_kernel<1, QUANT><<<blocks, BLOCK, 0, stream>>>(a); break;
-    case 2: attention_kernel<2, QUANT><<<blocks, BLOCK, 0, stream>>>(a); break;
-    case 4: attention_kernel<4, QUANT><<<blocks, BLOCK, 0, stream>>>(a); break;
-    case 5: attention_kernel<5, QUANT><<<blocks, BLOCK, 0, stream>>>(a); break;
-    case 8: attention_kernel<8, QUANT><<<blocks, BLOCK, 0, stream>>>(a); break;
+    case 1: attention_kernel<1, QUANT, CENTERED><<<blocks, BLOCK, 0, stream>>>(a); break;
+    case 2: attention_kernel<2, QUANT, CENTERED><<<blocks, BLOCK, 0, stream>>>(a); break;
+    case 4: attention_kernel<4, QUANT, CENTERED><<<blocks, BLOCK, 0, stream>>>(a); break;
+    case 5: attention_kernel<5, QUANT, CENTERED><<<blocks, BLOCK, 0, stream>>>(a); break;
+    case 8: attention_kernel<8, QUANT, CENTERED><<<blocks, BLOCK, 0, stream>>>(a); break;
     }
 }
 
@@ -570,6 +588,27 @@ void launch_head(const uint4 *code, const uint16_t *scale, const float *x, int h
     head_kernel<KT><<<blocks, BLOCK, 0, stream>>>(code, scale, x, hidden, vocab, logits);
 }
 
+/* A pass never straddles the calibration boundary. Before it, save the
+ * pre-RoPE keys. After it, both the store and attention use the fitted mean. */
+void pro_args(const nabi_cuda *e, gemv_args &g, attention_args &t) {
+    if (!e->b.key_mean) return;
+    if (e->pos < PRO) {
+        g.stride = e->d.layers * e->d.kv;
+        g.calib = e->b.calib + e->pos * g.stride;
+    } else {
+        g.mean = t.mean = e->b.key_mean;
+        t.turn = e->b.turn;
+    }
+}
+
+void pro_encode(nabi_cuda *e, int n) {
+    const dims &d = e->d;
+    const kv_cache kv = {e->kv, e->mem.kv_page / 2, (int32_t)d.kv_heads, (int32_t)d.heads, e->kv_quant};
+    const int blocks = blocks_for(d.layers * d.kv_heads, BLOCK / 32);
+    cudaStream_t stream = e->stream;
+    pro_encode_kernel<<<blocks, BLOCK, 0, stream>>>(kv, e->slot[0].frame, d.layers * d.kv, e->b.calib, e->b.key_mean, e->b.turn, n);
+}
+
 /* The step's launches. `seen`: resident positions before it; `pages`: resident pages with it. */
 template <int KT>
 void launch_step(nabi_cuda *e, size_t seen, size_t pages, bool head) {
@@ -618,6 +657,7 @@ void launch_step(nabi_cuda *e, size_t seen, size_t pages, bool head) {
     gemv_args g = {};
     g.raw = b.raw, g.step = info, g.q = b.q, g.kv = kv, g.eps = e->eps;
     attention_args t = {};
+    pro_args(e, g, t);
     t.segment = (int)e->segment;
     t.k = KT, t.seen = (int32_t)seen, t.parts = (int32_t)std::min<size_t>(PARTS, pages);
     t.frames = (int32_t)e->mem.kv_frames, t.q = b.q, t.pages = page_list, t.kv = kv;
@@ -729,15 +769,18 @@ void launch_wide_weights(const job &j, const act *acts, float *y, cudaStream_t s
     gemv3_wide_kernel<SCALES, KT, KW, WARPS, PANELS><<<blocks, threads, 0, stream>>>(j, acts, y, 0x10101010u);
 }
 
-template <int QUANT>
+template <int QUANT, bool CENTERED = false>
 void launch_wide_attention(const attention_args &a, cudaStream_t stream) {
-    const int blocks = a.kv.kv_heads * a.parts * ATT_CREWS, share = a.kv.heads / a.kv.kv_heads, threads = attention_threads(share);
+    if constexpr (QUANT && !CENTERED)
+        if (a.mean) return launch_wide_attention<QUANT, true>(a, stream);
+    const int share = a.kv.heads / a.kv.kv_heads, threads = attention_threads(share, CENTERED);
+    const int blocks = a.kv.kv_heads * a.parts * attention_crews(share, CENTERED);
     switch (share) {
-    case 1: attention_wide_kernel<1, QUANT><<<blocks, threads, 0, stream>>>(a); break;
-    case 2: attention_wide_kernel<2, QUANT><<<blocks, threads, 0, stream>>>(a); break;
-    case 4: attention_wide_kernel<4, QUANT><<<blocks, threads, 0, stream>>>(a); break;
-    case 5: attention_wide_kernel<5, QUANT><<<blocks, threads, 0, stream>>>(a); break;
-    case 8: attention_wide_kernel<8, QUANT><<<blocks, threads, 0, stream>>>(a); break;
+    case 1: attention_wide_kernel<1, QUANT, CENTERED><<<blocks, threads, 0, stream>>>(a); break;
+    case 2: attention_wide_kernel<2, QUANT, CENTERED><<<blocks, threads, 0, stream>>>(a); break;
+    case 4: attention_wide_kernel<4, QUANT, CENTERED><<<blocks, threads, 0, stream>>>(a); break;
+    case 5: attention_wide_kernel<5, QUANT, CENTERED><<<blocks, threads, 0, stream>>>(a); break;
+    case 8: attention_wide_kernel<8, QUANT, CENTERED><<<blocks, threads, 0, stream>>>(a); break;
     }
 }
 
@@ -765,6 +808,7 @@ void launch_wide_step(nabi_cuda *e, size_t seen, size_t pages) {
     gemv_args g = {};
     g.step = (const step_info *)b.wide, g.q = b.q, g.kv = kv, g.eps = e->eps;
     attention_args t = {};
+    pro_args(e, g, t);
     t.k = CHUNK, t.parts = a.parts, t.frames = (int32_t)e->mem.kv_frames;
     t.pages = (const uint32_t *)(b.step + sizeof(step_info)), t.kv = kv, t.out = b.part_out, t.stat = b.part_stat;
 
@@ -961,6 +1005,14 @@ int load_weights(nabi_cuda *e, arena &a, uploader *up, char *err, size_t len) {
     return 0;
 }
 
+void make_turn(const nabi_cuda *e, size_t pos, float *c, float *s) {
+    for (size_t i = 0; i < DIM / 2; i++) {
+        const float angle = (float)pos * e->inv_freq[i];
+        c[i] = cosf(angle) * e->mscale;
+        s[i] = sinf(angle) * e->mscale;
+    }
+}
+
 int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len) {
     if (!(e->file = nabi_file_open(o->path, err, len))) return -1;
     const nabi_file_header *h = nabi_file_info(e->file);
@@ -997,6 +1049,11 @@ int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len)
         return -1;
     }
     e->kv_quant = (int)o->kv_quant;
+    shape.pro_kv = o->pro_kv;
+    if (shape.pro_kv && !e->kv_quant) {
+        set_error(err, len, "PRO-KV needs a Q8_0 or Q4_0 KV cache");
+        return -1;
+    }
     if (o->prefill_k && o->prefill_k != KMAX && o->prefill_k != CHUNK && o->prefill_k != WIDE) {
         set_error(err, len, "prefill_k = %u is not 0, %d, %d or %d", o->prefill_k, (int)KMAX, (int)CHUNK, (int)WIDE);
         return -1;
@@ -1082,6 +1139,16 @@ int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len)
     if (o->hot_tokens) e->rope_limit = std::max(e->rope_limit, e->max_seq);
     e->inv_freq.resize(DIM / 2);
     e->mscale = nabi_rope_init(h->rope_theta, DIM, h->max_positions, e->stretched ? e->max_seq : 0, e->inv_freq.data());
+    /* Same turns as place_token(), shared across all layers and heads. */
+    for (size_t p = 0; p < e->d.turns;) {
+        const size_t n = std::min(e->d.turns - p, STAGING / sizeof(rotation));
+        uint8_t *buf;
+        if (up.next(&buf, err, len)) return -1;
+        rotation *r = (rotation *)buf;
+        for (size_t i = 0; i < n; i++) make_turn(e, p + i, r[i].c, r[i].s);
+        if (up.send(e->b.turn + p, 0, n * sizeof(rotation), err, len) || up.flip(err, len)) return -1;
+        p += n;
+    }
     e->key_sum.resize(sketch_count(e->d, e->track), std::vector<float>(e->d.kv));
     e->query_sum.resize(e->d.kv);
     if (e->track == 2) {
@@ -1189,11 +1256,7 @@ void place_token(nabi_cuda *e, uint32_t t, uint32_t token, step_info *info, uint
     info->frame[j] = (uint32_t)e->slot[p / PAGE].frame;
     info->slot[j] = (uint32_t)(p % PAGE);
     if (p % PAGE == PAGE - 1) e->info[p / PAGE].complete = 1;
-    for (size_t i = 0; i < DIM / 2; i++) {
-        const float angle = (float)(p + e->rope_shift) * e->inv_freq[i];
-        info->cos[j][i] = cosf(angle) * e->mscale;
-        info->sin[j][i] = sinf(angle) * e->mscale;
-    }
+    make_turn(e, p + e->rope_shift, info->cos[j], info->sin[j]);
     const uint8_t *from = e->embed + token * row;
     if (e->embed_dtype == NABI_DTYPE_Q4_0) memcpy(rows + t * row, from, row);
     else decode_row(e->embed_dtype, from, e->d.hidden, (float *)rows + t * e->d.hidden);
@@ -1201,7 +1264,10 @@ void place_token(nabi_cuda *e, uint32_t t, uint32_t token, step_info *info, uint
 
 size_t list_pages(nabi_cuda *e, uint8_t *step) { /* frames in position order */
     uint32_t *list = (uint32_t *)(step + sizeof(step_info));
-    for (size_t v = 0; v < e->visible.size(); v++) list[v] = (uint32_t)e->slot[e->visible[v]].frame;
+    for (size_t v = 0; v < e->visible.size(); v++) {
+        const uint32_t p = e->visible[v];
+        list[v] = (p << 16) | (uint32_t)e->slot[p].frame;
+    }
     return e->visible.size();
 }
 
@@ -1215,6 +1281,12 @@ int run_step(nabi_cuda *e, const uint32_t *tokens, uint32_t k, float *logits, na
     const size_t len = sizeof e->err;
     const dims &d = e->d;
     const buffers &b = e->b;
+    if (b.key_mean && e->pos < PRO && e->pos + k > PRO) {
+        const uint32_t first = PRO - e->pos;
+        if (run_step(e, tokens, first, logits, s, next)) return -1;
+        return run_step(e, tokens + first, k - first, logits ? logits + first * d.vocab : nullptr,
+                        s, next ? next + first : nullptr);
+    }
     const size_t frames = e->mem.kv_frames;
     size_t seen = e->visible.size() * PAGE;
     if (e->pos % PAGE) seen -= PAGE - e->pos % PAGE;
@@ -1237,6 +1309,7 @@ int run_step(nabi_cuda *e, const uint32_t *tokens, uint32_t k, float *logits, na
     case 3: launch_step<3>(e, seen, pages, head); break;
     case 4: launch_step<4>(e, seen, pages, head); break;
     }
+    if (b.key_mean && e->pos + k == PRO) pro_encode(e, PRO);
     if (head) { /* also without `next`: the sampler is what looks for NaN and +infinity */
         const cudaStream_t stream = e->stream;
         const nabi_run_sampler greedy = {}, *c = next && s ? s : &greedy;
@@ -1284,6 +1357,7 @@ int run_wide_step(nabi_cuda *e, const uint32_t *tokens, uint32_t k) {
     TRY(cudaEventRecord(e->sent[turn], e->stream));
     if (k == WIDE) launch_wide_step<WIDE>(e, seen, pages);
     else launch_wide_step<CHUNK>(e, seen, pages);
+    if (b.key_mean && e->pos + k == PRO) pro_encode(e, PRO);
     TRY(cudaGetLastError());
 #ifdef NABI_ENABLE_VAULT
     e->history.insert(e->history.end(), tokens, tokens + k);
@@ -1294,6 +1368,7 @@ int run_wide_step(nabi_cuda *e, const uint32_t *tokens, uint32_t k) {
 
 /* The next pass of a prefill with `left` tokens to go. Wide attention cannot mask earlier documents. */
 uint32_t prefill_width(const nabi_cuda *e, uint32_t left) {
+    if (e->b.key_mean && e->pos < PRO) left = std::min<uint32_t>(left, PRO - e->pos);
     const uint32_t to_page = PAGE - e->pos % PAGE;
     if (e->b.wide && e->prefill_k > KMAX && !e->segment) {
         if (to_page == PAGE && left >= CHUNK) return e->prefill_k == WIDE && left >= WIDE ? WIDE : CHUNK;
@@ -1424,6 +1499,16 @@ void nabi_cuda_reset(nabi_cuda *e) {
 
 const char *nabi_cuda_error(const nabi_cuda *e) { return e->err; }
 const nabi_file_header *nabi_cuda_info(const nabi_cuda *e) { return nabi_file_info(e->file); }
+uint32_t nabi_cuda_pro_kv_window(const nabi_cuda *e) { return e->b.key_mean ? PRO : 0; }
+
+int nabi_cuda_sync(nabi_cuda *e) {
+    if (e->failed) return NABI_RUN_ERROR;
+    cudaError_t rc = cudaSetDevice(e->device);
+    if (rc == cudaSuccess) rc = cudaStreamSynchronize(e->stream);
+    if (rc == cudaSuccess) return NABI_RUN_OK;
+    set_error(e->err, sizeof e->err, "CUDA sync: %s", cudaGetErrorString(rc));
+    return fail(e);
+}
 
 void nabi_cuda_tiered_stats(const nabi_cuda *e, nabi_run_stats *out) {
     *out = e->stats;
@@ -1535,6 +1620,13 @@ int nabi_cuda_rewind(nabi_cuda *e, uint64_t pos) {
                   pos > e->pos ? "" : e->track ? " with tracked pages" : ": its page was evicted");
         return NABI_RUN_ERROR;
     }
+    if (e->b.key_mean && e->pos >= PRO && pos && pos < PRO) {
+        char *err = e->err;
+        size_t len = sizeof e->err;
+        TRY(cudaSetDevice(e->device));
+        pro_encode(e, (int)pos);
+        TRY(cudaGetLastError());
+    }
     /* Causal attention ignores the rows after pos until they are overwritten. */
     e->pos = (size_t)pos;
 #ifdef NABI_ENABLE_VAULT
@@ -1632,7 +1724,7 @@ static int vault_identity(nabi_cuda *e) {
     s.kv_heads = h->kv_heads;
     s.dim = h->head_dim;
     s.vocab = h->vocab;
-    s.kv_quant = e->kv_quant;
+    s.kv_quant = e->kv_quant | (e->b.key_mean ? NABI_VAULT_PRO : 0);
     s.page_tokens = PAGE;
     s.page_bytes = e->mem.kv_page;
     s.mode = e->track | (e->host_tier << 1);
@@ -1679,6 +1771,10 @@ int nabi_cuda_vault_page(nabi_cuda *e, uint32_t page, void *dst, size_t bytes) {
 /* Independent fresh prefill reference. Restrict attention to the new segment
  * until the caller opens attention to the entire prefix for the query. */
 int nabi_cuda_vault_segment(nabi_cuda *e, int begin, uint64_t offset) {
+    if (e->b.key_mean) {
+        set_error(e->err, sizeof e->err, "PRO-KV requires a single causal prefix");
+        return -1;
+    }
     if (e->track || e->failed || (begin && (offset < e->pos + e->rope_shift || offset >= e->rope_limit))) {
         set_error(e->err, sizeof e->err, "invalid independent segment offset or mode");
         return -1;
@@ -1700,6 +1796,10 @@ int nabi_cuda_vault_mount(nabi_cuda *e, const char *const *paths, const uint64_t
                           size_t count, uint64_t *mounted, uint64_t *room) {
     char *err = e->err;
     size_t len = sizeof e->err;
+    if (e->b.key_mean) {
+        set_error(err, len, "PRO-KV documents cannot be mounted");
+        return -1;
+    }
     if (!paths || !mounted || !count || count > e->max_seq || e->track || e->host_tier) {
         set_error(err, len, "mount requires indexed documents and untracked resident KV");
         return -1;
@@ -1789,6 +1889,22 @@ int nabi_cuda_vault_save(nabi_cuda *e, const char *path) {
     }
     if (e->failed || !path || vault_identity(e)) return -1;
     TRY(cudaSetDevice(e->device));
+    std::vector<float> mean;
+    std::vector<uint16_t> calib;
+    if (e->b.key_mean) {
+        const size_t stride = e->d.layers * e->d.kv, rows = std::min<size_t>(e->pos, PRO);
+        try {
+            mean.resize(stride); /* all zero until the fit, including after reset */
+            calib.resize(std::max<size_t>(1, rows * stride));
+        } catch (const std::bad_alloc &) {
+            set_error(err, len, "KV vault: out of memory");
+            return -1;
+        }
+        if (rows == PRO)
+            TRY(cudaMemcpyAsync(mean.data(), e->b.key_mean, stride * sizeof(float), cudaMemcpyDeviceToHost, e->stream));
+        if (rows)
+            TRY(cudaMemcpyAsync(calib.data(), e->b.calib, rows * stride * sizeof(uint16_t), cudaMemcpyDeviceToHost, e->stream));
+    }
     TRY(cudaStreamSynchronize(e->stream));
     nabi_vault_header h = {};
     // Persist the tail sketch for document search. Live partial pages retain
@@ -1799,7 +1915,13 @@ int nabi_cuda_vault_save(nabi_cuda *e, const char *path) {
     h.pos = e->pos;
     h.query = e->query;
     h.pages = (uint32_t)e->info.size();
-    nabi_vault_view v = {&h, e->info.data(), e->key_sum.empty() ? nullptr : e->key_sum[0].data(), e->history.data(), nullptr, 0};
+    nabi_vault_view v = {};
+    v.header = &h;
+    v.table = e->info.data();
+    v.key_sum = e->key_sum.empty() ? nullptr : e->key_sum[0].data();
+    v.tokens = e->history.data();
+    v.key_mean = mean.data();
+    v.calib = calib.data();
     int rc = nabi_vault_save(path, &v, vault_read, e, err, len);
     if (tail) e->info.back().sketch = 0;
     return rc;
@@ -1810,6 +1932,12 @@ static int vault_restore(nabi_cuda *e, const nabi_vault_view &v) {
     size_t len = sizeof e->err, bytes = e->mem.kv_page;
     const uint8_t *src = v.payload;
     nabi_cuda_reset(e);
+    if (v.mean) {
+        const size_t stride = e->d.layers * e->d.kv;
+        TRY(cudaMemcpyAsync(e->b.key_mean, v.key_mean, stride * sizeof(float), cudaMemcpyHostToDevice, e->stream));
+        if (v.mean->rows)
+            TRY(cudaMemcpyAsync(e->b.calib, v.calib, v.mean->rows * stride * sizeof(uint16_t), cudaMemcpyHostToDevice, e->stream));
+    }
     e->pos = v.header->pos;
     e->query = v.header->query;
     e->history.assign(v.tokens, v.tokens + e->pos);

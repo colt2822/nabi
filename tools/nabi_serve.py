@@ -2369,7 +2369,7 @@ def open_backend(a):
             return nr.Engine(a.nabi, a.embed, a.head, int(a.kv_budget_mb * 1e6),
                              min(a.ctx or 32768, limit) if a.bitrip_kv else a.ctx,
                              kv_dtype, True, bool(a.bitrip_kv),
-                             bitrip=nr.build_bitrip(a.bitrip_kv) if a.bitrip_kv else None, threads=a.threads)
+                             bitrip=nr.build_bitrip(a.bitrip_kv) if a.bitrip_kv else None, threads=a.threads, pro_kv=a.pro_kv)
     if a.backend == "cuda":
         first = CudaBackend(engine(), tok, name, a.spec, a.kv_vault_load, a.kv_vault_save, a.kv_vault_mount, a.kv_vault_offsets)
     else:
@@ -2440,6 +2440,7 @@ def parse_args(argv=None):
     ap.add_argument("--kv-vault-offsets", metavar="N,M", help="optional absolute RoPE starts in mount order")
     ap.add_argument("--kv-vault-save", metavar="PATH", help="save prompt KV before the last token")
     ap.add_argument("--kv-vault-load", metavar="PATH", help="restore KV for a matching prompt prefix")
+    ap.add_argument("--pro-kv", action="store_true", help="center the keys of a q8 or q4 cache before RoPE")
     ap.add_argument("--kv-quant", choices=("fp16", "q8", "q4"), default="fp16",
                     help="KV cache: q8 holds 1.88 times the tokens in the same memory, q4 3.56 "
                          "times, but neither is bit-exact and q4 loses more (default fp16)")

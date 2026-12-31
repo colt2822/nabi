@@ -252,10 +252,23 @@ after the build.
 | Option | Effect |
 |---|---|
 | `--kv-quant q8`, `q4` | 1.88 or 3.56 times the context in the same memory. Neither is bit-exact, and q4 loses more. |
+| `--pro-kv` | Center Q8 or Q4 keys before RoPE. The first 16 tokens calibrate the mean for each layer and KV head. |
+| `--kv-vault-save PATH`, `--kv-vault-load PATH` | Save or restore all prompt tokens before the last one. The model, KV format and prefix must match. |
 | `--kv-budget-mb N` | Size of the KV cache, 240 by default. This limits the context length. |
 | `--vram-target-gb X` | Hard limit for GPU memory. |
 | `--spec` | Drafts tokens from text already in the prompt or reply. It helps most when the reply repeats the prompt. |
 | `--hot-tokens 4096 --max-seq 262144` | Long context on the GPU, with most of the KV cache in host RAM. Attention becomes approximate. |
+
+For example, save a prompt prefix on the CPU, then use it on a GPU with the same model and tokenizer.
+
+```bash
+build/nabi --nabi "$MODEL" --chat --prompt "Summarize the water cycle." --kv-quant q4 --pro-kv --kv-vault-save prefix.nabi_kv
+build/nabi --nabi "$MODEL" --chat --prompt "Summarize the water cycle." --kv-quant q4 --pro-kv --kv-vault-load prefix.nabi_kv --backend cuda
+```
+
+A PRO-KV vault stores the calibration keys and means alongside the quantized pages. Keep it private because
+it also contains the prompt token IDs. Use the same `--pro-kv` setting on both ends. Independent document
+mounts are incompatible with PRO-KV. The first save or load on an engine also hashes the model file.
 
 `--help` lists the rest.
 

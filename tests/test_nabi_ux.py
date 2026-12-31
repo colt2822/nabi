@@ -356,6 +356,15 @@ class Serve(Case):
         a = sv.parse_args(ux.build_serve_args(name="nabi-mock", port=0, mock=True))
         self.assertEqual((a.mock, a.port), (True, 0))
 
+    def test_pro_kv(self):
+        model = self.add() / "m.nabi"
+        for cmd in ("run", "serve"):
+            args = ux.parse_args([cmd, str(model), "--backend", "cpu", "--pro-kv"])
+            name, path, tune = ux.prepare(args)
+            a = sv.parse_args(ux.build_serve_args(path, tune, name))
+            self.assertEqual((a.pro_kv, a.kv_quant), (True, "q8"))
+            self.assertIn("--pro-kv", self.nabi(cmd, str(model), "--pro-kv", "--kv-quant", "fp16", status=2)[1])
+
     def test_urls(self):
         self.assertEqual(ux.serve_urls("0.0.0.0", 80), {"Web UI": "http://localhost:80/", "OpenAI": "http://localhost:80/v1",
                                                         "Ollama": "http://localhost:80"})

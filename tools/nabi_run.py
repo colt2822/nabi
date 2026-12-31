@@ -121,7 +121,7 @@ class Shape(C.Structure):
                                    "vocab", "embed_dtype", "head_dtype", "kv_dtype", "embed_on_host",
                                    "max_positions")]
     _fields_ += [("kv_budget_bytes", u64), ("max_seq", u64), ("no_qk_norm", u32),
-                 ("num_experts", u32), ("num_experts_per_tok", u32), ("moe_intermediate", u32)]
+                 ("num_experts", u32), ("num_experts_per_tok", u32), ("moe_intermediate", u32), ("pro_kv", u32)]
 
 
 class Memory(C.Structure):
@@ -137,7 +137,7 @@ class Options(C.Structure):
     _fields_ = [("path", C.c_char_p), ("embed", Table), ("head", Table), ("kv_budget_bytes", u64),
                 ("max_seq", u64), ("kv_dtype", u32), ("embed_on_host", u32), ("host_tier", u32),
                 ("sketch_layer", u32), ("isa", i32), ("threads", i32), ("kv_hook", KV_HOOK),
-                ("kv_user", C.c_void_p), ("backend", C.c_char_p)]
+                ("kv_user", C.c_void_p), ("backend", C.c_char_p), ("pro_kv", u32)]
 
 
 class Stats(C.Structure):
@@ -171,7 +171,7 @@ class CudaVram(C.Structure):  # include/nabi_cuda_engine.h
 class CudaOptions(C.Structure):
     _fields_ = [("path", C.c_char_p), ("overlay", C.c_char_p), ("device", i32), ("host_tier", u32),
                 ("track_pages", u32), ("sketch_layer", u32), ("vram_budget", u64), ("max_seq", u64),
-                ("kv_quant", u32), ("hot_tokens", u32), ("prefill_k", u32)]
+                ("kv_quant", u32), ("hot_tokens", u32), ("prefill_k", u32), ("pro_kv", u32)]
 
 
 class SpecStats(C.Structure):
@@ -252,9 +252,10 @@ def load_library():
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")  # do not spin when other jobs need the cores
     inc, block = ROOT / "include", block_library()
     path = compile_library("libnabi_run", [ROOT / "src" / "nabi_run.c", ROOT / "src" / "nabi_kv_vault.c",
+                                           ROOT / "src" / "nabi_kv_quant.c",
                                            ROOT / "src" / "nabi_ngram.c"],
                            ["-fopenmp", "-pthread", f"-I{inc}", str(block), "-ldl", "-lm", "-lz"],
-                           [inc / "nabi_run.h", inc / "nabi_kv_vault.h", inc / "nabi_ngram.h", inc / "nabi_tiered.h",
+                           [inc / "nabi_run.h", inc / "nabi_kv_vault.h", inc / "nabi_kv_quant.h", inc / "nabi_ngram.h", inc / "nabi_tiered.h",
                             inc / "nabi_block.h", inc / "nabi.h", block])
     lib = C.CDLL(str(path))
     P, Z, S = C.c_void_p, C.c_size_t, C.c_char_p
@@ -385,12 +386,12 @@ def find_table(path, name, vocab, hidden):
     raise RunError(f"{path}: no {name}.q4_0 or {name}.q8_0")
 
 
-def plan(lib, dims, kv_budget, embed=Q4_0, head=Q8_0, kv_dtype=F16, embed_on_host=False, max_seq=0):
+def plan(lib, dims, kv_budget, embed=Q4_0, head=Q8_0, kv_dtype=F16, embed_on_host=False, max_seq=0, pro_kv=False):
     """Memory of a model that need not exist, by the computation the engine itself uses. A budget
     that the engine would refuse is an error here too."""
     m = Memory()
     s = Shape(**dims, embed_dtype=embed, head_dtype=head, kv_dtype=kv_dtype, embed_on_host=embed_on_host,
-              kv_budget_bytes=kv_budget, max_seq=max_seq)
+              kv_budget_bytes=kv_budget, max_seq=max_seq, pro_kv=pro_kv)
     rc = lib.nabi_run_plan(C.byref(s), C.byref(m))
     if rc == KV_FULL:
         raise RunError(f"the KV budget of {kv_budget} bytes is smaller than one page ({m.kv_page} bytes)")
@@ -424,7 +425,7 @@ class Engine:
 
     def __init__(self, nabi, embed=None, head=None, kv_budget=240_000_000, max_seq=0, kv_dtype=F16,
                  embed_on_host=False, host_tier=False, sketch_layer=None, hook=None, bitrip=None,
-                 backend=None, isa=-1, threads=0, lib=None):
+                 backend=None, isa=-1, threads=0, lib=None, pro_kv=False):
         self.lib, self._run, self.bitrip = lib or load_library(), None, None
         self.hook_error, self._busy = None, False
         h = read_header(nabi)
@@ -432,7 +433,7 @@ class Engine:
         o = Options(path=os.fsencode(nabi), kv_budget_bytes=kv_budget, max_seq=max_seq, kv_dtype=kv_dtype,
                     embed_on_host=embed_on_host, host_tier=host_tier, isa=isa, threads=threads,
                     sketch_layer=h.n_layers // 2 if sketch_layer is None else sketch_layer,
-                    backend=os.fsencode(backend) if backend else None)
+                    backend=os.fsencode(backend) if backend else None, pro_kv=pro_kv)
         if embed:
             o.embed = find_table(embed, EMBED, h.vocab, h.hidden)
         if head:
@@ -566,7 +567,8 @@ class Engine:
     def vault_load(self, path, prefix):
         """Restore a matching prompt prefix. Returns how many tokens came back."""
         pos = u64()
-        ids = (u32 * len(prefix))(*prefix) if prefix else None
+        # NULL disables matching in C. An empty prefix must only accept an empty vault.
+        ids = (u32 * len(prefix))(*prefix)
         self.check(self.call(self.lib.nabi_run_vault_load, os.fsencode(path), ids, len(prefix), C.byref(pos)))
         self.pos = pos.value
         return pos.value
@@ -705,18 +707,22 @@ class CudaEngine(Engine):
     KV_QUANT = {"fp16": (0, 256), "q8": (1, 136), "q4": (2, 72)}  # nabi_cuda_options.kv_quant, bytes per head and position
 
     def __init__(self, nabi, library, kv_budget=240_000_000, max_seq=0, vram_budget=0, kv_quant="fp16", track_pages=False, hot_tokens=0,
-                 draft_model=None):
+                 draft_model=None, pro_kv=False):
         """hot_tokens replaces kv_budget and allows max_seq to exceed the VRAM capacity.
         Above max_positions the tiered engine uses YaRN up to MAX_STRETCH times."""
         self._run = self.bitrip = self.hook_error = None
         self._busy, self.pos, self.spec_stats = False, 0, None
         h = read_header(nabi)
         code, row = self.KV_QUANT[kv_quant]
+        if pro_kv and not code:
+            raise RunError("PRO-KV needs a Q8_0 or Q4_0 KV cache")
         page = self.PAGE_TOKENS * h.n_layers * 2 * h.kv_heads * row
         afford = kv_budget // page * self.PAGE_TOKENS if page else 0
         if not afford and not hot_tokens:
             raise RunError(f"the KV budget of {kv_budget} bytes is smaller than one page ({page} bytes)")
         self.lib, err = load_cuda(library), C.create_string_buffer(512)
+        if pro_kv and not hasattr(self.lib, "nabi_cuda_pro_kv_window"):
+            raise RunError("rebuild cuda-engine for --pro-kv")
         self.draft = None
         if draft_model:
             if hot_tokens or track_pages:
@@ -742,7 +748,7 @@ class CudaEngine(Engine):
             limit = min(max_seq or afford, afford, h.max_positions or afford)
         self.options = CudaOptions(path=os.fsencode(nabi), vram_budget=vram_budget, max_seq=limit,
                                    kv_quant=code, host_tier=bool(hot_tokens), track_pages=bool(track_pages or hot_tokens),
-                                   hot_tokens=hot_tokens, sketch_layer=h.n_layers // 2 if hot_tokens else 0)
+                                   hot_tokens=hot_tokens, sketch_layer=h.n_layers // 2 if hot_tokens else 0, pro_kv=pro_kv)
         self._run = self.lib.nabi_cuda_create(C.byref(self.options), err, len(err))
         if not self._run:
             raise RunError("CUDA engine: " + err.value.decode(errors="replace"))
@@ -761,7 +767,7 @@ class CudaEngine(Engine):
                 if vram_budget and vram_budget <= m.total:
                     raise RunError("no VRAM budget left for the draft model")
                 self.draft = CudaEngine(draft_model, library, kv_budget, self.context,
-                                        vram_budget - m.total if vram_budget else 0, kv_quant)
+                                        vram_budget - m.total if vram_budget else 0, kv_quant, pro_kv=pro_kv)
         except BaseException:
             self.close()
             raise
@@ -861,6 +867,14 @@ class CudaEngine(Engine):
     def prefill_room(self):
         """Tokens up to the end of the widest pass that can start here or at the next page."""
         return self.PREFILL_KMAX - self.pos % self.PAGE_TOKENS
+
+    def sync(self):
+        """Wait for queued CUDA work, including headless prefill."""
+        fn = self.lib.nabi_cuda_sync
+        fn.restype, fn.argtypes = C.c_int, [C.c_void_p]
+        self.check(self.call(fn))
+        if self.draft:
+            self.draft.sync()
 
     def step(self, token):
         self.check_token(token)
@@ -1017,7 +1031,8 @@ def open_cuda(a, max_seq=0):
     # then the only limit.
     budget = 0 if a.vram_target_gb is None else int(a.vram_target_gb * 1e9) or 1 << 62
     e = CudaEngine(a.nabi, a.cuda_lib, int(a.kv_budget_mb * 1e6), max_seq, budget, a.kv_quant,
-                   hot_tokens=getattr(a, "hot_tokens", 0), draft_model=getattr(a, "draft_model", None))
+                   hot_tokens=getattr(a, "hot_tokens", 0), draft_model=getattr(a, "draft_model", None),
+                   pro_kv=getattr(a, "pro_kv", False))
     try:
         assert_cuda(e)
         for text in cuda_spillover(e):
@@ -1239,6 +1254,13 @@ def rates(prompt_ns, token_ns):
 
 
 def validate_vault_args(ap, a):
+    if getattr(a, "pro_kv", False):
+        if getattr(a, "mock", False):
+            ap.error("--pro-kv needs a real model")
+        if a.kv_quant == "fp16":
+            ap.error("--pro-kv needs --kv-quant q8 or q4")
+        if a.kv_vault_mount:
+            ap.error("--pro-kv cannot be combined with --kv-vault-mount")
     if a.kv_vault_offsets is not None and not a.kv_vault_mount:
         ap.error("--kv-vault-offsets requires --kv-vault-mount")
     if a.kv_vault_mount is not None:
@@ -1308,6 +1330,7 @@ def parse_args(argv):
     ap.add_argument("--kv-quant", choices=("fp16", "q8", "q4"), default="fp16",
                     help="KV cache: q8 holds 1.88 times the tokens in the same memory, q4 3.56 "
                          "times, but neither is bit-exact and q4 loses more (default fp16)")
+    ap.add_argument("--pro-kv", action="store_true", help="center the keys of a q8 or q4 cache before RoPE")
     ap.add_argument("--draft-model", metavar="FILE", help="small CUDA .nabi model with the same token IDs, up to three guesses per pass")
     ap.add_argument("--self-spec", action="store_true", help="draft with the outer half of CPU v3/v4 blocks")
     ap.add_argument("--spec", action="store_true", help="speculative decoding by prompt lookup: the same output, "
@@ -1338,7 +1361,7 @@ def generate(a):
     on_host = a.embed_on == "host"
     target = CPU_TARGET_GB if a.vram_target_gb is None else a.vram_target_gb
     if a.plan_14b:
-        m = plan(load_library(), QWEN3_14B, budget, kv_dtype=kv_dtype, embed_on_host=on_host)
+        m = plan(load_library(), QWEN3_14B, budget, kv_dtype=kv_dtype, embed_on_host=on_host, pro_kv=a.pro_kv)
         print("Qwen3-14B, computed from its shape")
         print(memory_report(m, "Q4_0", "Q8_0", on_host, a.kv_dtype.upper(), target))
         return 0
@@ -1368,7 +1391,7 @@ def generate(a):
         limit = max_seq
     with open_cuda(a, max_seq) if cuda else Engine(
             a.nabi, a.embed, a.head, budget, max_seq, kv_dtype, on_host, bool(a.bitrip_kv),
-            bitrip=build_bitrip(a.bitrip_kv) if a.bitrip_kv else None, threads=a.threads) as e:
+            bitrip=build_bitrip(a.bitrip_kv) if a.bitrip_kv else None, threads=a.threads, pro_kv=a.pro_kv) as e:
         m = e.memory()
         draft_memory = e.draft.memory() if cuda and e.draft else None
         row = header.vocab * header.hidden
@@ -1442,7 +1465,7 @@ def generate(a):
                if header.version == VERSION_MOE}
         print(json.dumps({"model": Path(a.nabi).name, "backend": a.backend, "version": header.version,
                           "bits_per_weight": weight_bits(header), **moe,
-                          "kv_quant": a.kv_quant,
+                          "kv_quant": a.kv_quant, "pro_kv": a.pro_kv,
                           "status": STATUS[status], **r, "spec": spec,
                           "memory": as_dict(m), "kv": as_dict(s),
                           **({"draft_model": Path(a.draft_model).name, "draft_memory": as_dict(draft_memory)}

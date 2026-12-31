@@ -28,7 +28,7 @@ all: nabi
 # The command-line program. It needs no Python at run time.
 nabi: $(CLI)
 
-CLI_SRC := $(addprefix src/nabi_,cli.c tok.c run.c kv_vault.c ngram.c block_runner.c 3bit_cpu.c kernel.c)
+CLI_SRC := $(addprefix src/nabi_,cli.c tok.c run.c kv_vault.c kv_quant.c ngram.c block_runner.c 3bit_cpu.c kernel.c)
 $(CLI): $(CLI_SRC) $(HEADERS) Makefile | $(BUILD)
 	$(CC) $(BASE) -DNABI_CLI_TOK $(SIMD) $(CFLAGS) -fopenmp -pthread $(CLI_SRC) -o $@ -Wl,-rpath,'$$ORIGIN' -ldl -lz -lm
 

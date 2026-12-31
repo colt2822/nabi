@@ -72,6 +72,7 @@ typedef struct {
                                 * YaRN above max_positions (nabi_rope.h), up to
                                 * NABI_CUDA_MAX_STRETCH times. Qwen validated Qwen3 up to 131,072. */
     uint32_t prefill_k;        /* widest pass of nabi_cuda_prefill(): 4, 16 or 32; 0: the default, 32 */
+    uint32_t pro_kv;           /* center Q8_0 or Q4_0 keys before RoPE, off by default */
 } nabi_cuda_options;
 
 /* Needs no GPU and no file. Uses the dimensions, head_dtype, kv_budget_bytes (0: all that is
@@ -79,7 +80,8 @@ typedef struct {
  * sizes beyond 64 bits do not fit either. Use track_pages=2 to budget automatic tiering
  * scratch, and kv_budget_bytes = hot_tokens * kv_page / 16. For extended contexts set
  * shape.max_positions to the requested logical limit after validating the
- * NABI_CUDA_MAX_STRETCH bound. */
+ * NABI_CUDA_MAX_STRETCH bound. With shape.pro_kv, scratch also covers the means, calibration
+ * keys and rotations for the logical context. The KV page size is unchanged. */
 int nabi_cuda_plan(const nabi_run_shape *shape, uint64_t vram_budget, uint64_t overlay_bytes,
                    int track_pages, nabi_cuda_vram *out);
 /* The same for NABI_DTYPE_PANELS, NABI_DTYPE_P3125 or NABI_DTYPE_P3250. */
@@ -88,8 +90,13 @@ int nabi_cuda_plan_panels(const nabi_run_shape *shape, uint32_t panel_dtype, uin
 
 nabi_cuda *nabi_cuda_create(const nabi_cuda_options *o, char *err, size_t err_len);
 void nabi_cuda_destroy(nabi_cuda *e);
+/* Number of keys used to fit the mean, or zero for an ordinary cache. */
+uint32_t nabi_cuda_pro_kv_window(const nabi_cuda *e);
+/* Wait for previously queued work on this engine, including headless prefill. */
+int nabi_cuda_sync(nabi_cuda *e);
 /* Independent documents, packed densely. NULL offsets selects consecutive positions. All files must
- * have the engine's kv_quant. Keys of Q8_0 and Q4_0 documents at an offset other than 0 are rounded again. */
+ * have the engine's kv_quant. Keys of Q8_0 and Q4_0 documents at an offset other than 0 are rounded again.
+ * PRO-KV supports causal prefixes only. Each independent document would need its own mean. */
 int nabi_cuda_vault_mount(nabi_cuda *e, const char *const *paths, const uint64_t *offsets,
                           size_t count, uint64_t *mounted, uint64_t *room);
 /* Fresh isolated prefill. Begin a segment at offset or pass begin=0 to

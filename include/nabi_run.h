@@ -122,6 +122,7 @@ typedef struct {
     /* Mixture of experts, version 4; all 0 in a dense model. As in the file, intermediate is
      * num_experts_per_tok * moe_intermediate. */
     uint32_t num_experts, num_experts_per_tok, moe_intermediate;
+    uint32_t pro_kv;                  /* budget centered Q8_0 or Q4_0 keys and their calibration window */
 } nabi_run_shape;
 
 /* Exact sizes of what the engine stores, computed and not measured. `device` is what a card
@@ -167,6 +168,7 @@ typedef struct {
     nabi_kv_hook kv_hook;    /* may be NULL */
     void *kv_user;
     const char *backend;     /* shared library, or NULL for the CPU */
+    uint32_t pro_kv;         /* center the keys of a Q8_0 or Q4_0 cache: PRO-KV in nabi_kv_quant.h */
 } nabi_run_options;
 
 typedef struct {
