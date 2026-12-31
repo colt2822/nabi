@@ -1,21 +1,22 @@
-# NABI version 4: mixture of experts
+# NABI version 4 mixture of experts
 
 **Draft format.** The engine reads local Qwen3-MoE files. The format may change before publication.
 [Version 3](NABI_V3_SPEC.md) remains frozen. Its reserved bytes are zero and old readers refuse version 4.
 
-Version 4 is version 3 with Qwen3-MoE blocks instead of dense MLPs. Everything not listed here is as in version 3: layout, tensor
-table, checksums, dtypes, 3-bit panels, INT8 activations. Every layer has experts; files with both kinds of layer do not exist.
+Version 4 uses Qwen3-MoE blocks in every layer. It preserves the version 3 layout, tensor table,
+checksums, dtypes, 3-bit panels and INT8 activations except for the changes below. A single file
+cannot mix dense and expert layers.
 
 ## Header
 
 | Offset | Type | Field | Qwen3-30B-A3B |
 |---:|---|---|---:|
 | 8 | u32 | `version` | 4 |
-| 64 | u32 | `intermediate`: always `num_experts_per_tok * moe_intermediate`, the active width | 6,144 |
+| 64 | u32 | `intermediate` equals `num_experts_per_tok * moe_intermediate`, the active width | 6,144 |
 | 124 | u32 | `num_experts`, 1 to 65,535 (the CUDA engine takes up to 1,024) | 128 |
 | 128 | u32 | `num_experts_per_tok`, 1 to 8 | 8 |
 | 132 | u32 | `moe_intermediate`, a multiple of 128 | 768 |
-| 136 | u8[120] | reserved: 0, and readers refuse anything else | 0 |
+| 136 | u8[120] | Reserved bytes must all be zero | 0 |
 
 ## Tensors
 
@@ -27,7 +28,7 @@ These replace `mlp.gate_proj`, `mlp.up_proj` and `mlp.down_proj` of each layer. 
 | `mlp.experts.gate_up_proj.nabi_panels` | panels | 2EM x H | `[E][H / 128][M / 32 of gate, then M / 32 of up]` |
 | `mlp.experts.down_proj.nabi_panels` | panels | EH x M | `[E][M / 128][H / 32]` |
 
-One expert is contiguous and is an ordinary version 3 matrix. The two stacks are not one matrix each: the expert is the outermost index.
+Each stack uses the expert as its outermost index. The panels for one expert form a contiguous version 3 matrix.
 
 ## Execution
 
@@ -37,11 +38,12 @@ One expert is contiguous and is an ordinary version 3 matrix. The two stacks are
 2. Take the `num_experts_per_tok` largest logits, best first. Of equal logits the lower id comes first.
 3. `weight = exp(logit - max)`, divided by the sum over the chosen experts. This is Hugging Face's softmax over all experts followed by
    `norm_topk_prob = true`. A model with `norm_topk_prob = false` cannot be stored.
-4. For each chosen expert: `gate` and `up` read the INT8 codes of `x`, which are the same for all experts. `down` reads the codes of
+4. For each chosen expert, `gate` and `up` read the INT8 codes of `x`, which are the same for all experts. `down` reads the codes of
    `silu(gate) * up`, with its activation scales multiplied by `weight`.
 5. Add the outputs.
 
-If a logit is not finite, experts 0, 1, 2, ... are used with NaN weights: no address leaves the file and the error reaches the output.
+For a nonfinite logit, the engine uses experts 0, 1, 2, ... with NaN weights. This keeps reads within
+the file and propagates the error to the output.
 
 ## Loading a model
 

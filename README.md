@@ -206,6 +206,33 @@ chat, separates thinking from answers, and shows speed, time to first token, KV 
 **Connect Your Tools** gives client settings for this server. If prompted, enter the API key. The page
 keeps it in the tab's session storage and keeps the conversation in memory.
 
+### PRO-KV restores
+
+Start the server with a local model and either Q4 or Q8 KV.
+
+```bash
+./bin/nabi serve /path/to/model.nabi --pro-kv --kv-quant q4
+```
+
+Send a chat message, clear the chat and repeat the same message. The **PRO-KV restore** tile shows
+the latest successful restore time and the fraction of vault lookups that restored at least one token.
+Single-slot CPU and CUDA chat with 128-wide heads keep up to four private temporary prompt snapshots.
+Explicit vault paths, KV tiering and batch scheduling disable automatic snapshots. A missing or damaged
+automatic snapshot triggers fresh prefill. An invalid explicit load returns an error.
+
+`GET /metrics?format=json` exposes these fields under `pro_kv` when the server is running.
+
+| Field | Meaning |
+|---|---|
+| `enabled` | Whether the engine is using PRO-KV |
+| `lookups`, `hits` | All automatic and explicit lookups since startup, including misses and rejected loads, and the number of successful nonempty restores |
+| `hit_rate` | `hits / lookups` from 0 to 1, or 0 before the first lookup |
+| `restore_seconds` | `last`, `p50` and `p95` over the latest 1,024 hits, all `null` before the first hit, plus lifetime `count` and `sum` |
+
+Timing includes prefix lookup and engine restore through CUDA completion. It excludes snapshot writes
+and the remaining prompt prefill. Live continuations, attention page hits and batch prefix reuse have
+separate accounting. The Prometheus endpoint at `/metrics` also reports the `nabi_pro_kv_*` metrics.
+
 ## Ollama API compatibility
 
 Use the server root as the Ollama base URL. `GET /api/version`, `GET /api/tags` and `POST /api/show`
@@ -305,7 +332,9 @@ python3 tools/nabi_run.py --nabi model.nabi --chat --prompt 'Why is the sky blue
 
 ```bash
 make -j2 test     # CPU, no model needed
-make cuda-test    # GPU kernels against the C reference, no model needed
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
+make nabi-cuda cuda-test    # GPU kernels against the C reference, no model needed
+NABI_GPU=0 make test_nabi_moe.run test_nabi_prokv_cuda.run test_nabi_prokv_serve.run
 ```
 
 ## Layout
