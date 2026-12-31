@@ -20,6 +20,7 @@ import nabi_bench_compare as bc  # noqa: E402
 import nabi_serve as sv  # noqa: E402
 import nabi_ux as ux  # noqa: E402
 import test_nabi_end_to_end as e2e  # noqa: E402
+import test_nabi_moe as moe  # noqa: E402
 
 
 class Case(unittest.TestCase):
@@ -89,6 +90,20 @@ class Release(Case):
         self.assertEqual((run["backend"], run["new_tokens"], run["verification"]["ok"]), ("cpu", 6, True))
         (root / "build/libnabi_sample.so").unlink()
         self.assertFalse(self.isolated(nabi, "doctor", status=1)["ready"])
+
+    def test_packaged_moe_with_pro_kv(self):
+        self.command("tar", "-xzf", self.archive)
+        root = self.tmp / self.name
+        for spec in ("NABI_V3_SPEC.md", "NABI_V4_SPEC.md", "QWEN4_NABI_V5.md"):
+            self.assertTrue((root / "docs" / spec).is_file())
+        dims = moe.moe_dims(4, 2, 128)
+        model = moe.write_model(self.tmp / "tiny-moe.nabi", dims, moe.make_tensors(dims))
+        # Cross the 16-token calibration window in the relocated native CLI.
+        prompt = ",".join(map(str, range(1, 18)))
+        run = self.isolated(root / "build/nabi", "--nabi", model, "--backend", "cpu", "--prompt", prompt,
+                            "--kv-quant", "q4", "--pro-kv", "--threads", "1", "--max-tokens", "5")
+        self.assertEqual((run["version"], run["num_experts"], run["num_experts_per_tok"]), (4, 4, 2))
+        self.assertEqual((run["kv_quant"], run["pro_kv"], run["new_tokens"]), ("q4", True, 5))
 
     def test_one_command_install_repeat_and_tamper(self):
         prefix = self.tmp / "some prefix"

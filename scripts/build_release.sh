@@ -49,18 +49,18 @@ cc=("${CC:-cc}" -std=c11 -O3 -march=x86-64 -mtune=generic -Iinclude -Wall -Wextr
 shared=(-D_GNU_SOURCE -fPIC -shared "-Wl,-z,defs")
 local_libs=("-L$build" "-Wl,-rpath,\$ORIGIN")
 "${cc[@]}" "${shared[@]}" src/nabi_{block_runner,3bit_cpu,kernel}.c -pthread -lm -o "$build/libnabi_block.so"
-"${cc[@]}" "${shared[@]}" src/nabi_{run,kv_vault,ngram}.c -fopenmp -pthread "${local_libs[@]}" \
+"${cc[@]}" "${shared[@]}" src/nabi_{run,kv_vault,kv_quant,ngram}.c -fopenmp -pthread "${local_libs[@]}" \
     -lnabi_block -ldl -lz -lm -o "$build/libnabi_run.so"
 "${cc[@]}" "${shared[@]}" src/nabi_sample.c -lm -o "$build/libnabi_sample.so"
 # The CLI only needs POSIX. Avoid glibc 2.38's C23 strtoull dependency with newer GNU headers.
 "${cc[@]}" -D_POSIX_C_SOURCE=200809L -DNABI_CLI_TOK src/nabi_{cli,tok}.c "${local_libs[@]}" \
-    -lnabi_run -lnabi_block -ldl -lm -o "$build/nabi"
+    -lnabi_run -lnabi_block -ldl -lz -lm -o "$build/nabi"
 
 install -m 755 bin/nabi "$stage/bin/"
 install -m 755 scripts/install.sh "$stage/"
 install -m 644 LICENSE README.md "$stage/"
 install -m 644 assets/nabi_wordmark{,_light}.svg "$stage/assets/"
-install -m 644 docs/NABI_V3_SPEC.md "$stage/docs/"
+install -m 644 docs/NABI_V{3,4}_SPEC.md docs/QWEN4_NABI_V5.md "$stage/docs/"
 install -m 644 tools/nabi_{arch,batch_scheduler,format,grammar,inspect,run,serve,ux,webui}.py "$stage/tools/"
 install -m 755 tools/nabi_bench_compare.py "$stage/tools/"
 install -m 644 deploy/{README.md,nabi-server@.service,8081.env.example,8082.env.example} "$stage/deploy/"
