@@ -11,11 +11,14 @@
 
 --spec: off, mtp (a token of the draft layer per pass), ngram (up to 3 tokens copied from the text), hybrid (both, up to 3).
 
-ENGINE..: --engine PROGRAM --nabi FILE --ngram FILE [--prewarm-ngram] [--rows FILE] [--max-seq N] [--kv pro-q4|fp32]
-          [--prefill-chunk N] [--prefill-math gemm|int]
+ENGINE..: --engine PROGRAM --nabi FILE --ngram FILE [--prewarm-ngram] [--rows FILE] [--max-seq N] [--kv pro-q4|pro-q8|fp32]
+          [--prefill-chunk N] [--prefill-math gemm|full|int] [--device N]
+
+The card is the first one of CUDA_VISIBLE_DEVICES, or --device N, which replaces that variable. Numbers are those of nvidia-smi.
+With neither it is card 0.
 
 By default the runner uses a 524,288-position centered Q4 KV cache with INT8
-index keys. --kv fp32 keeps the original reference path (default 8,192).
+index keys. --kv pro-q8 stores keys and values with 8 bits in 1.9 times the memory. --kv fp32 keeps the original reference path (default 8,192).
 Use --ngram MODEL.ngram_q4 --prewarm-ngram to warm the INT4 sidecar and token embeddings before the first prompt.
 --rows supplies gathered BF16 values and requires a BF16 sidecar.
 
@@ -240,13 +243,13 @@ def pass_bytes(k, context, expert=1.18e6, kv="fp32"):
     once = 81 * 2 * 256 * 8192 * 2 + 80 * 4 * 8192 * 2                      # hyper-connections
     once += (30 * (12288 * 2048 + 2048 * 4096) + 10 * (9216 * 2048 + 2048 * 4096)) * panel + (30 * 64 + 10 * 640) * 2048 * 2
     once += 30 * 2 * 32 * 128 * 128 * 4 + VOCAB * 2048 * 34 / 32 + (8192 + 2048) * 2048 * 2     # states, head, n-gram layer
-    # Two 512-element rows per position, with an FP16 scale per 32 codes in PRO-Q4.
-    row_pair = 2 * 512 * (0.5 + 2 / 32) if kv == "pro-q4" else 2 * 512 * 4
+    # Two 512-element rows per position, with an FP16 scale per 32 codes in PRO-KV.
+    row_pair = 2 * 512 * {"pro-q4": 0.5 + 2 / 32, "pro-q8": 1 + 2 / 32}.get(kv, 4)
     each = 40 * (257 * 2048 * 2 + 9 * expert) + 10 * min(context, 2048) * row_pair
     if context // 4 > 512:
-        # The PRO-Q4 index shares a load across 2 or 4 queries when possible.
+        # The PRO-KV index shares a load across 2 or 4 queries when possible.
         groups = 1 if kv == "fp32" else (4 if k % 4 == 0 else 2 if k % 2 == 0 else 1)
-        each += 10 * (context // 4) * (136 if kv == "pro-q4" else 512) / groups
+        each += 10 * (context // 4) * (512 if kv == "fp32" else 136) / groups
     return once + k * each
 
 
@@ -420,11 +423,14 @@ def main():
         q.add_argument("--keep-cached", action="store_true", help="keep model pages cached on the host for repeated runs")
         q.add_argument("--prewarm-ngram", action="store_true", help="fault the sidecar and host token embeddings into RAM on load")
         q.add_argument("--max-seq", type=int, help="capacity including decode (default 524288, or 8192 with --kv fp32)")
-        q.add_argument("--kv", choices=("pro-q4", "fp32"), default="pro-q4")
+        q.add_argument("--kv", choices=("pro-q4", "pro-q8", "fp32"), default="pro-q4")
         q.add_argument("--flow", type=int, choices=(0, 1), default=1, help="0: a launch per role of the fused kernels")
         q.add_argument("--prefill-chunk", type=int, help="prompt tokens per pass, a multiple of 32 up to 2048; 0: passes of 32, the bits of decoding")
-        q.add_argument("--prefill-math", choices=("gemm", "int"), help="dense projections of a chunk: cuBLAS with binary16, or the INT8 kernels")
+        q.add_argument("--prefill-math", choices=("gemm", "full", "int"), help="dense projections of a chunk: cuBLAS with binary16, or the INT8 kernels of "
+                       "decoding. full and int also keep what binary16 rounds away, which costs speed and brings no logits closer")
         q.add_argument("--out")
+    for n in ("chat", "probes", "check", "speed", "needle", "bits"):
+        cs[n].add_argument("--device", help="card, as nvidia-smi numbers them (default: CUDA_VISIBLE_DEVICES)")
     for n in ("chat", "probes"):
         cs[n].add_argument("--tokenizer", required=True)
         modes = cs[n].add_mutually_exclusive_group()
@@ -461,6 +467,8 @@ def main():
     cs["check"].add_argument("--work", required=True, help="directory of existing reference trace and logit fixtures")
     cs["check"].add_argument("--passes", type=int, nargs="*", default=[32, 1, 3, 13])
     a = p.parse_args()
+    if getattr(a, "device", None) is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = a.device       # the engine inherits it
     if a.cmd in ("chat", "probes"):
         if a.mtp is not None:
             a.spec = "mtp" if a.mtp == "1" else "off"

@@ -1,7 +1,7 @@
 /*
  * nabi_qwen4_cuda.cu - Qwen4-35B-A3B from a .nabi file of tools/qwen4_export.py, on one GPU.
  *
- *     nabi_qwen4_cuda --nabi MODEL.nabi --ngram MODEL.ngram [--rows ROWS] [--max-seq N] [--kv pro-q4|fp32] [--keep-cached 1] [--flow 0]
+ *     nabi_qwen4_cuda --nabi MODEL.nabi --ngram MODEL.ngram [--rows ROWS] [--max-seq N] [--kv pro-q4|pro-q8|fp32] [--keep-cached 1] [--flow 0]
  *     nabi_qwen4_cuda --nabi MODEL.nabi --ngram MODEL.ngram_q4 [--prewarm-ngram 1]
  *
  * reads commands from standard input, a line each, and answers each with a line of JSON. tools/qwen4_run.py has the
@@ -21,7 +21,7 @@
  *
  * What runs where:
  *     nabi_qwen4_ops.cuh       hyper-connections, DeltaNet, reference sparse attention, n-gram layer, draft fusion
- *     nabi_qwen4_prokv.cuh     Q4 KV cache, Q8 index keys, parallel top-512 and sparse gather
+ *     nabi_qwen4_prokv.cuh     Q4 or Q8 KV cache, Q8 index keys, parallel top-512 and sparse gather
  *     nabi_qwen4_moe_fast.cuh  router and the nine experts of a token, 3.25 and 2.25 bits mixed
  *     nabi3_cuda_ops.cuh       the 3.25-bit attention projections, INT8 activations
  *     host                     embedding rows and n-gram rows, copied through pinned memory
@@ -468,12 +468,13 @@ struct sparse_put_args {
     float *values;
     q4_pro_cache cache;
 };
-template <bool PRO> __global__ void sparse_put_kernel(sparse_put_args a) {
+template <int QUANT> __global__ void sparse_put_kernel(sparse_put_args a) { /* QUANT 0: the FP32 reference */
+    constexpr bool PRO = QUANT != 0;
     const int k = a.index.k;
     int b = blockIdx.x;
     if (b < 16 * k) return q4_norm_block(a.q, b);
     if ((b -= 16 * k) < 2 * k) {
-        if (PRO) return q4_pro_put_block(a.cache, a.key, a.value, b);
+        if (PRO) return q4_pro_put_block<PRO ? QUANT : (int)NABI_CUDA_KV_Q4>(a.cache, a.key, a.value, b);
         return q4_norm_block(a.key, b);
     }
     if ((b -= 2 * k) < 4 * k) return q4_norm_block(a.iq, b);
@@ -693,6 +694,7 @@ struct engine {
     cudaStream_t s;
     int max_seq, vocab;
     bool keep_cached, prokv;
+    int quant; /* of the PRO-KV cache: NABI_CUDA_KV_Q4 or _Q8; 0: FP32 */
     size_t weight_bytes = 0, state_bytes = 0, bank_bytes = 0;
     size_t kv_bytes = 0, index_bytes = 0;
     layer L[41]; /* 40: the draft layer */
@@ -786,10 +788,10 @@ struct engine {
             l.tail = work<float>(Q4_RING * Q4_INDEX_DIM), l.qk = work<float>(WIDE * Q4_INDEX_WIDE);
             if (prokv) {
                 auto &c = l.cache;
-                c.kv = {work<uint16_t>(q4_pro_bytes(max_seq) / 2), q4_pro_bytes(PAGE) / 2, 2 * A_KV, 2 * A_HEADS, NABI_CUDA_KV_Q4};
+                c.kv = {work<uint16_t>(q4_pro_bytes(max_seq, quant) / 2), q4_pro_bytes(PAGE, quant) / 2, 2 * A_KV, 2 * A_HEADS, quant};
                 c.calib = work<__half>(Q4_CALIB * Q4_KV_WIDTH), c.mean = work<float>(Q4_KV_WIDTH);
                 c.pool = work<uint8_t>(q4_pool_bytes(max_seq));
-                kv_bytes += q4_pro_bytes(max_seq), index_bytes += q4_pool_bytes(max_seq);
+                kv_bytes += q4_pro_bytes(max_seq, quant), index_bytes += q4_pool_bytes(max_seq);
             } else {
                 l.keys = work<float>((size_t)max_seq * Q4_KV_WIDTH), l.values = work<float>((size_t)max_seq * Q4_KV_WIDTH);
                 l.pooled = work<float>((size_t)(max_seq / Q4_GROUP) * Q4_INDEX_DIM);
@@ -841,8 +843,8 @@ struct engine {
         small_head = small;
     }
 
-    engine(const model_file &f_, gram_table &g_, int max_seq_, bool keep_cached_, bool prokv_)
-        : f(f_), grams(g_), max_seq(max_seq_), vocab((int)f_.h->vocab), keep_cached(keep_cached_), prokv(prokv_) {
+    engine(const model_file &f_, gram_table &g_, int max_seq_, bool keep_cached_, int quant_)
+        : f(f_), grams(g_), max_seq(max_seq_), vocab((int)f_.h->vocab), keep_cached(keep_cached_), prokv(quant_ != 0), quant(quant_) {
         CHECK(cudaStreamCreate(&s));
         CHECK(cudaMallocHost(&staging, STAGE));
         for (int i = 0; i < 40; i++) L[i] = load_layer("layers." + std::to_string(i) + ".", i % FULL_EVERY == FULL_EVERY - 1);
@@ -1117,8 +1119,9 @@ struct engine {
     }
     /* Both formats share the query norms, index projections and position-keyed
      * ring. A rejected draft is overwritten before it can enter a later group. */
-    template <bool PRO> void sparse_put(const layer &l, int k, int p, const float *rope, const float *rk, const float *rv, int from) {
-        at_position(sparse_put_kernel<PRO>, 128, p, [=](int p) {
+    template <int QUANT> void sparse_put(const layer &l, int k, int p, const float *rope, const float *rk, const float *rv, int from) {
+        constexpr bool PRO = QUANT != 0;
+        at_position(sparse_put_kernel<QUANT>, 128, p, [=](int p) {
             q4_index_args index = index_args(l, rope, p, k);
             index.qk += from * Q4_INDEX_WIDE;
             const sparse_put_args a = {
@@ -1129,7 +1132,7 @@ struct engine {
             return std::make_pair(a, k * 23 + (p + k) / Q4_GROUP - p / Q4_GROUP);
         });
     }
-    void compressed(const layer &l, int k, int p, const float *rope, const float *rk, const float *rv) {
+    template <int QUANT> void compressed(const layer &l, int k, int p, const float *rope, const float *rk, const float *rv) {
         qsa_args a = sparse_work;
         a.pool = l.cache.pool, a.pick = chosen, a.kv = l.cache.kv, a.mean = l.cache.mean;
         a.turn = rope, a.code_stride = stride(k), a.q = g;
@@ -1139,9 +1142,9 @@ struct engine {
          * Both pieces write codes in the original projection layout. */
         for (int from = 0; from < k; from += a.k) {
             const int at = p + from;
-            if (at == Q4_CALIB) q4_pro_fit_kernel<<<A_KV, 32, 0, s>>>(l.cache, rope);
+            if (at == Q4_CALIB) q4_pro_fit_kernel<QUANT><<<A_KV, 32, 0, s>>>(l.cache, rope);
             a.seen = at, a.k = at < Q4_CALIB ? std::min(k - from, Q4_CALIB - at) : k - from;
-            sparse_put<true>(l, a.k, at, rope, rk, rv, from);
+            sparse_put<QUANT>(l, a.k, at, rope, rk, rv, from);
             if ((at + a.k) / I_RATIO > I_BUDGET) {
                 if (a.k % 4 == 0) select<4>(a);
                 else if (a.k % 2 == 0) select<2>(a);
@@ -1151,17 +1154,17 @@ struct engine {
             a.y = raw + from * 2 * A_HEADS * A_DIM, a.out = spare + from * A_HEADS * A_DIM, a.codes = codes + from;
             const bool fused = one_launch && k <= KMAX;
             a.epoch = capture ? 1 : ++attn_epoch;
-            at_position(fused ? qsa_gather_contiguous_kernel<QSA_CONTIG_FLOW> : qsa_gather_contiguous_kernel<QSA_ATTEND>, BLOCK, at, [=](int p) {
+            at_position(fused ? qsa_gather_contiguous_kernel<QSA_CONTIG_FLOW, QUANT> : qsa_gather_contiguous_kernel<QSA_ATTEND, QUANT>, BLOCK, at, [=](int p) {
                 qsa_args step = a;
                 step.seen = p;
                 return std::make_pair(step, a.k * (A_KV * A_JOIN + (fused ? A_HEADS : 0)));
             });
-            if (!fused) qsa_gather_contiguous_kernel<QSA_JOIN><<<a.k * A_HEADS, BLOCK, 0, s>>>(a);
+            if (!fused) qsa_gather_contiguous_kernel<QSA_JOIN, QUANT><<<a.k * A_HEADS, BLOCK, 0, s>>>(a);
         }
         part("sparse: attention");
     }
     void uncompressed(const layer &l, int k, int p, const float *rope, const float *rk, const float *rv) {
-        sparse_put<false>(l, k, p, rope, rk, rv, 0);
+        sparse_put<0>(l, k, p, rope, rk, rv, 0);
         const bool choose = (p + k) / 4 > Q4_BUDGET;
         if (choose) {
             at_position(q4_index_score_kernel, 256, p, [=](int p) { return std::make_pair(index_args(l, rope, p, k), k * (((p + k) / 4 + Q4_SCORED - 1) / Q4_SCORED)); });
@@ -1184,7 +1187,8 @@ struct engine {
         dense({{l.in[0], 8192}, {l.in[1], 512}, {l.in[2], 512}}, 2048, k, raw);
         const float *rk = raw + (size_t)width(k) * 8192, *rv = rk + (size_t)width(k) * 512;
         part("sparse: projections in");
-        if (prokv) compressed(l, k, p, rope, rk, rv);
+        if (quant == NABI_CUDA_KV_Q8) compressed<NABI_CUDA_KV_Q8>(l, k, p, rope, rk, rv);
+        else if (prokv) compressed<NABI_CUDA_KV_Q4>(l, k, p, rope, rk, rv);
         else uncompressed(l, k, p, rope, rk, rv);
         dense({{l.out, 2048}}, 4096, k, o);
         part("sparse: projection out");
@@ -1368,9 +1372,9 @@ struct engine {
     /* ---- chunks of a prompt, see nabi_qwen4_prefill.cuh ---- */
     bulk_prefill bulk;
     struct stage { uint16_t *embed = nullptr; uint8_t *rows = nullptr; cudaEvent_t done = nullptr; } stages[2]; /* pinned; one is filled while the card uses the other */
-    void start_bulk(int tokens, bool tensor) {
-        REQUIRE(prokv, "--prefill-chunk needs --kv pro-q4");
-        bulk.tensor = tensor;
+    void start_bulk(int tokens, bool tensor, bool rests) {
+        REQUIRE(prokv, "--prefill-chunk needs --kv pro-q4 or pro-q8");
+        bulk.tensor = tensor, bulk.rests = rests;
         bulk.start(s, tokens, max_seq);
         state_bytes += bulk.bytes;
         for (stage &t : stages) {
@@ -1440,13 +1444,13 @@ struct engine {
             const layer &l = L[40];
             const float *next = B.e + 2048;
             q4_norm({next, nd_embedding, B.x, nullptr, drafts, 1, 2048, 1, 2048, 2048, 2048, 0, 1e-6f}, s);
-            bulk_narrow_kernel<<<(drafts + 1) / 2, 256, 0, s>>>(B.x, B.half, (size_t)drafts * 2048);
+            B.narrow(B.x, B.half, B.half_rest, (size_t)drafts * 2048);
             B.to_half(fc_embedding, 2048 * 2048, B.wide16);
-            B.gemm(B.wide16, CUDA_R_16F, 2048, 2048, B.half, 1.0f / BULK_UP, B.o, CUDA_R_32F, drafts);
+            B.gemm2(B.wide16, 2048, 2048, B.half, B.half_rest, BULK_UP, B.o, drafts);
             norm(B.X, nd_hidden, B.big, drafts);
-            bulk_narrow_kernel<<<drafts * 2, 256, 0, s>>>(B.big, B.n, (size_t)drafts * Q4_WIDE);
+            B.narrow(B.big, B.n, B.n_rest, (size_t)drafts * Q4_WIDE);
             B.to_half(fc_hidden, 2048 * 2048, B.wide16);
-            B.gemm(B.wide16, CUDA_R_16F, 2048, 2048, B.n, 1.0f / BULK_UP, B.D, CUDA_R_32F, 4 * drafts);
+            B.gemm2(B.wide16, 2048, 2048, B.n, B.n_rest, BULK_UP, B.D, 4 * drafts);
             debt = B.o, owed = Q4_OWE_PLAIN;
             bulk_block(l, B.D, drafts, dpos, turn + Q4_ROPE_DIM, debt, owed, 0);
             dpos += drafts;
@@ -1756,8 +1760,8 @@ static void cold_check(engine &E) {
 int main(int argc, char **argv) {
     const char *model = nullptr, *table = nullptr, *rows = nullptr;
     int max_seq = 0, keep = 0, one_launch = 1, chunk = -1;
-    bool tensor = true;
-    bool prokv = true;
+    bool tensor = true, full = false;
+    int quant = NABI_CUDA_KV_Q4;
     bool prewarm = false;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string o = argv[i];
@@ -1777,8 +1781,8 @@ int main(int argc, char **argv) {
             max_seq = (int)n;
         } else if (o == "--kv") {
             const std::string mode = argv[i + 1];
-            REQUIRE(mode == "pro-q4" || mode == "fp32", "--kv must be pro-q4 or fp32");
-            prokv = mode == "pro-q4";
+            REQUIRE(mode == "pro-q4" || mode == "pro-q8" || mode == "fp32", "--kv must be pro-q4, pro-q8 or fp32");
+            quant = mode == "pro-q4" ? NABI_CUDA_KV_Q4 : mode == "pro-q8" ? NABI_CUDA_KV_Q8 : 0;
         }
         else if (o == "--flow") one_launch = atoi(argv[i + 1]);
         else if (o == "--prefill-chunk") {
@@ -1788,13 +1792,14 @@ int main(int argc, char **argv) {
             chunk = (int)n;
         } else if (o == "--prefill-math") {
             const std::string math = argv[i + 1];
-            REQUIRE(math == "gemm" || math == "int", "--prefill-math must be gemm or int");
-            tensor = math == "gemm";
+            REQUIRE(math == "gemm" || math == "full" || math == "int", "--prefill-math must be gemm, full or int");
+            tensor = math != "int", full = math == "full";
         }
         else if (o == "--keep-cached") keep = atoi(argv[i + 1]);
         else REQUIRE(false, "unknown option %s", o.c_str());
     }
-    REQUIRE(model && argc % 2, "usage: %s --nabi FILE --ngram FILE [--prewarm-ngram 0|1] [--rows FILE] [--max-seq N] [--kv pro-q4|fp32] [--flow 0|1] [--keep-cached 0|1] [--prefill-chunk N] [--prefill-math gemm|int]", argv[0]);
+    REQUIRE(model && argc % 2, "usage: %s --nabi FILE --ngram FILE [--prewarm-ngram 0|1] [--rows FILE] [--max-seq N] [--kv pro-q4|pro-q8|fp32] [--flow 0|1] [--keep-cached 0|1] [--prefill-chunk N] [--prefill-math gemm|full|int]", argv[0]);
+    const bool prokv = quant != 0;
     if (!max_seq) max_seq = prokv ? 524288 : 8192;
     CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
     CHECK(cudaSetDevice(0));
@@ -1808,15 +1813,15 @@ int main(int argc, char **argv) {
     gram_table g(table, rows);
     size_t free0, free1, total;
     CHECK(cudaMemGetInfo(&free0, &total));
-    engine E(f, g, max_seq, keep, prokv);
+    engine E(f, g, max_seq, keep, quant);
     E.one_launch = one_launch;
 #ifdef NABI_QWEN4_BULK
     if (chunk < 0) chunk = prokv && p.major >= 8 ? std::min(1024, (max_seq + 31) / 32 * 32) : 0;
-    if (chunk > WIDE) E.start_bulk(chunk, tensor);
+    if (chunk > WIDE) E.start_bulk(chunk, tensor, full || !tensor);
     else chunk = 0;
 #else
     REQUIRE(chunk <= WIDE, "--prefill-chunk needs a build without NABI_QWEN4_SM61");
-    (void)tensor, chunk = 0;
+    (void)tensor, (void)full, chunk = 0;
 #endif
     CHECK(cudaMemGetInfo(&free1, &total));
     const double warm_start = now();
@@ -1827,8 +1832,8 @@ int main(int argc, char **argv) {
            "\"allocated_bytes\": %zu, \"max_seq\": %d, \"kv\": \"%s\", \"index\": \"%s\", \"kv_bytes\": %zu, \"index_bytes\": %zu, \"free_bytes\": %zu, \"total_bytes\": %zu, "
            "\"ngram_format\": \"%s\", \"ngram_bytes\": %zu, \"prewarm_s\": %.3f, \"ngram_resident_pages\": %ld, \"ngram_pages\": %zu, \"prefill_chunk\": %d, \"prefill_math\": \"%s\"}\n",
            p.name, p.pciBusID, now() - t, E.weight_bytes, E.weight_bytes / 1073741824.0, E.bank_bytes, E.state_bytes, free0 - free1, max_seq,
-           prokv ? "pro-q4" : "fp32", prokv ? "int8" : "fp32", E.kv_bytes, E.index_bytes, free1, total,
-           g.q4 ? "q4" : "bf16", g.bytes, warm_seconds, resident, (g.bytes + g.page - 1) / g.page, chunk, !chunk ? "passes of 32" : tensor ? "gemm" : "int");
+           quant == NABI_CUDA_KV_Q8 ? "pro-q8" : prokv ? "pro-q4" : "fp32", prokv ? "int8" : "fp32", E.kv_bytes, E.index_bytes, free1, total,
+           g.q4 ? "q4" : "bf16", g.bytes, warm_seconds, resident, (g.bytes + g.page - 1) / g.page, chunk, !chunk ? "passes of 32" : !tensor ? "int" : full ? "full" : "gemm");
     fflush(stdout);
     char *line = nullptr;
     size_t cap = 0;

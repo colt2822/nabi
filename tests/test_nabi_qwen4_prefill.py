@@ -106,7 +106,7 @@ static int cublasCreate(cublasHandle_t *) { return 0; }
 static int cublasSetStream(cublasHandle_t, cudaStream_t) { return 0; }
 static int cublasGemmEx(cublasHandle_t, int ta, int tb, int m, int n, int k, const void *alpha, const void *A, cudaDataType at, int lda, const void *B,
                         cudaDataType bt, int ldb, const void *beta, void *C, cudaDataType ct, int ldc, int, int) {
-    if (ta != CUBLAS_OP_T || tb != CUBLAS_OP_N || *(const float *)beta != 0 || lda < k || ldb < k || ldc < m) return 7;
+    if (ta != CUBLAS_OP_T || tb != CUBLAS_OP_N || (*(const float *)beta != 0 && (*(const float *)beta != 1 || ct != CUDA_R_32F)) || lda < k || ldb < k || ldc < m) return 7;
     auto all = [&](const void *p, cudaDataType t, int rows, int ld) {
         std::vector<float> v((size_t)rows * k);
         for (int r = 0; r < rows; r++) for (int i = 0; i < k; i++)
@@ -121,7 +121,7 @@ static int cublasGemmEx(cublasHandle_t, int ta, int tb, int m, int n, int k, con
         for (int e = k / 16 * 16; e < k; e++) sum += x[e] * y[e];
         for (float l : lane) sum += l;
         sum *= *(const float *)alpha;
-        if (ct == CUDA_R_16F) ((uint16_t *)C)[(size_t)j * ldc + i] = nabi_f32_to_f16(sum); else ((float *)C)[(size_t)j * ldc + i] = sum;
+        if (ct == CUDA_R_16F) ((uint16_t *)C)[(size_t)j * ldc + i] = nabi_f32_to_f16(sum); else ((float *)C)[(size_t)j * ldc + i] = *(const float *)beta ? ((float *)C)[(size_t)j * ldc + i] + sum : sum;
     }
     return 0;
 }
@@ -140,6 +140,15 @@ template <class T> static T *room(size_t n) { void *p; cudaMalloc(&p, n * sizeof
 static float *noise(size_t n, float s = 1) { float *p = room<float>(n); for (size_t i = 0; i < n; i++) p[i] = s * gauss(); return p; }
 static uint16_t *bf16(size_t n, float s) { uint16_t *p = room<uint16_t>(n); for (size_t i = 0; i < n; i++) p[i] = __float_as_uint(s * gauss()) >> 16; return p; }
 static uint16_t half(float x) { return nabi_f32_to_f16(x); }
+/* INT8 products, binary16 products, and those with the rests of inputs and weights */
+enum { INT, GEMM, FULL };
+static const char *const MATH[] = {"INT8", "binary16", "binary16 with rests"};
+/* B has the buffers for rests; without them it is the default */
+static uint16_t *rest[4];
+static void use(bulk_prefill &B, int math) {
+    B.tensor = math != INT, B.rests = math != GEMM;
+    B.n_rest = B.rests ? rest[0] : nullptr, B.z_rest = B.rests ? rest[1] : nullptr, B.half_rest = B.rests ? rest[2] : nullptr, B.wide_rest = math == FULL ? rest[3] : nullptr;
+}
 static void bits(void *p, size_t n) { for (size_t i = 0; i < n / 4; i++) ((uint32_t *)p)[i] = (uint32_t)rng(); }
 static P3 *panels(int rows, int cols) {
     const size_t n = (size_t)rows * cols / 4096;
@@ -180,14 +189,24 @@ static act *encode(const float *x, int groups, int k) {
     }
     return to;
 }
-static void codes_close(const char *name, const act *a, const act *ref, int groups, int k) {
+static void codes_close(const char *name, const act *a, const act *ref, int groups, int k, double most = 1e-3) {
     size_t far = 0, other = 0;
     for (int t = 0; t < k; t++) for (int g = 0; g < groups; g++) {
         const act &x = a[(t / 32 * groups + g) * 32 + t % 32], &y = ref[(t / 32 * groups + g) * 32 + t % 32];
         for (int i = 0; i < 128; i++) { const int d = abs(((const int8_t *)x.q)[i] - ((const int8_t *)y.q)[i]); far += d > 1, other += d == 1; }
         far += !(fabsf(x.ax - y.ax) <= 2e-3f * y.ax);
     }
-    report(name, far, 0), report("    share that rounds differently", (double)other / (k * groups * 128.0), 0.04);
+    report(name, far, 0), report("    share that rounds differently", (double)other / (k * groups * 128.0), most);
+}
+
+/* the values of codes as a mixture would leave them for binary16 products */
+static void values(bulk_prefill &B, const act *codes, int k) {
+    for (int t = 0; t < k; t++) for (int g = 0; g < 16; g++) for (int c = 0; c < 128; c++) {
+        const act &a = codes[(t / 32 * 16 + g) * 32 + t % 32];
+        const float v = (float)a.q[c / 32][c & 1][(c & 7) >> 1][c % 32 >> 3] * a.ax * 16;
+        const size_t at = t * 2048 + g * 128 + c;
+        B.half[at] = half(v), rest[2][at] = half((v - nabi_f16_to_f32(half(v))) * 2048);
+    }
 }
 
 struct mixer { const float *norm; const uint16_t *down, *up, *inject; };
@@ -199,24 +218,27 @@ struct layer {
 };
 static float *positive(size_t n) { float *p = noise(n); for (size_t i = 0; i < n; i++) p[i] = 0.05f + fabsf(p[i]); return p; }
 
-static void flow_test(bulk_prefill &B) {
+static void flow_test(bulk_prefill &B, int math) {
+    const double most = math == GEMM ? 1e-3 : 1e-6;
     const mixer m = {noise(8192, 0.1f), bf16(256 * 8192, 0.02f), bf16(8192 * 256, 0.2f), bf16(4 * 8192, 0.03f)};
     float *h = noise(K * 8192), *h2 = copy(h, K * 8192), *debt = noise(K * 2048), *w = positive(K * 4), *n = room<float>(K * 8192), *z = room<float>(K * 256), *x = room<float>(K * 2048), *w2 = room<float>(K * 4);
     memcpy(B.w, w, K * 16);
-    B.flow(m, h, K, debt, Q4_OWE_WEIGHTED, true, true);
+    use(B, math), B.flow(m, h, K, debt, Q4_OWE_WEIGHTED, true, true);
     q4_inject(h2, debt, w, K), q4_norm({h2, m.norm, n, nullptr, K, 4, 2048, 4, 8192, 2048, 8192, 0, 1e-6f});
     q4_hc_low({m.down, m.inject, n, z, w2, K}), q4_hc_mix({m.up, z, n, x, K});
-    same("streams", h, h2, K * 8192 * 4), close("injection weights", B.w, w2, K * 4, 1e-3), close("mixture", B.x, x, K * 2048, 1e-3);
-    codes_close("codes", B.codes, encode(x, 16, K), 16, K);
+    same("streams", h, h2, K * 8192 * 4), close("injection weights", B.w, w2, K * 4, most), close("mixture", B.x, x, K * 2048, most);
+    codes_close("codes", B.codes, encode(x, 16, K), 16, K, math == GEMM ? 0.04 : 1e-4);
     const P3 *p = panels(4096, 2048);
     float *y = room<float>(MOST * 4096), *y2 = room<float>(MOST * 4096);
     act *codes = encode(B.x, 16, K);
     memcpy(B.codes, codes, sizeof(act) * 16 * 64);
-    B.tensor = true, B.dense(p, 4096, 2048, K, y), B.tensor = false, B.dense(p, 4096, 2048, K, y2);
-    close("dense: binary16 and INT8", y, y2, K * 4096, 1e-3);
+    values(B, codes, K);
+    use(B, INT), B.dense(p, 4096, 2048, K, y2);
+    use(B, GEMM), B.dense(p, 4096, 2048, K, y), close("dense: binary16 and INT8", y, y2, K * 4096, 1e-3);
+    use(B, FULL), B.dense(p, 4096, 2048, K, y), close("dense: with rests and INT8", y, y2, K * 4096, 1e-6);
 }
 
-static void linear_test(bulk_prefill &B, bool tensor) {
+static void linear_test(bulk_prefill &B, int math) {
     layer l = {};
     l.in[0] = panels(8192, 2048), l.in[1] = panels(4096, 2048), l.out = panels(2048, 4096);
     l.a = bf16(32 * 2048, 0.02f), l.b = bf16(32 * 2048, 0.02f), l.conv = noise(4 * 8192, 0.5f), l.rate = positive(32), l.bias = noise(32), l.norm = positive(128);
@@ -229,8 +251,8 @@ static void linear_test(bulk_prefill &B, bool tensor) {
         float *x = noise((size_t)MOST * 2048), *o = room<float>(MOST * 2048);
         act *codes = encode(x, 16, k);
         memcpy(B.x, x, (size_t)k * 2048 * 4), memcpy(B.codes, codes, sizeof(act) * 16 * ((k + 31) / 32 * 32));
-        for (int t = 0; t < k; t++) for (int g = 0; g < 16; g++) for (int c = 0; c < 128; c++) { const act &a = codes[(t / 32 * 16 + g) * 32 + t % 32]; B.half[t * 2048 + g * 128 + c] = half(16 * a.ax * a.q[c / 32][c & 1][(c & 7) >> 1][c % 32 >> 3]); }
-        B.tensor = tensor, B.linear(l, k, from), from = 0;
+        values(B, codes, k);
+        use(B, math), B.linear(l, k, from), from = 0;
         /* as linear() of the runner, 32 tokens at a time */
         bulk_prefill R = B;
         R.tensor = false, R.codes = codes;
@@ -244,10 +266,10 @@ static void linear_test(bulk_prefill &B, bool tensor) {
         q4_gdn_args b = {};
         b.y = g, b.z = gate, b.weight = l.norm, b.k = k, b.eps = 1e-6f;
         q4_gdn_out(b), R.codes = encode(g, 32, k), R.dense(l.out, 2048, 4096, k, o);
-        printf("%d tokens, %s\n", k, tensor ? "binary16" : "INT8");
-        const double most = tensor ? 3e-3 : 1e-5;
+        printf("%d tokens, %s\n", k, MATH[math]);
+        const double most = math == GEMM ? 3e-3 : 1e-6;
         close("gates", B.gates, gates, k * 64, most), close("output of the heads", B.g, g, k * 4096, most), close("state", l.state, state, 32 * 128 * 128, most);
-        close("history", l.past, past + kept->past * 8192, 3 * 8192, most), close("projection", B.o, o, k * 2048, tensor ? 1e-2 : 2e-3);
+        close("history", l.past, past + kept->past * 8192, 3 * 8192, most), close("projection", B.o, o, k * 2048, math == GEMM ? 1e-2 : 2e-3);
     }
 }
 
@@ -287,25 +309,26 @@ static void moe_test(bulk_prefill &B) {
 }
 
 struct put_args { q4_norm_args q, key, iq; q4_index_args index; const float *value; q4_pro_cache cache; };
-static void put_kernel(put_args a) { /* sparse_put_kernel<true> of the runner */
+template <int QUANT> static void put_kernel(put_args a) { /* sparse_put_kernel of the runner */
     const int k = a.index.k;
     int b = blockIdx.x;
     if (b < 16 * k) return q4_norm_block(a.q, b);
-    if ((b -= 16 * k) < 2 * k) return q4_pro_put_block(a.cache, a.key, a.value, b);
+    if ((b -= 16 * k) < 2 * k) return q4_pro_put_block<QUANT>(a.cache, a.key, a.value, b);
     if ((b -= 2 * k) < 4 * k) return q4_norm_block(a.iq, b);
     if ((b -= 4 * k) < k) return q4_ring_put(a.index, b);
     q4_pool_q8_block(a.index, a.cache.pool, b - k);
 }
-static void sparse_test(bulk_prefill &B, int p, bool tensor) {
+template <int QUANT> static void sparse_test(bulk_prefill &B, int p, int math) {
+    const size_t row = QUANT == NABI_CUDA_KV_Q8 ? 128 : 64, block = kv_block(QUANT); /* bytes */
     layer l = {};
     l.in[0] = panels(8192, 2048), l.in[1] = panels(512, 2048), l.in[2] = panels(512, 2048), l.out = panels(2048, 4096);
     l.index = bf16(640 * 2048, 0.02f), l.nq = noise(256, 0.1f), l.nk = noise(256, 0.1f), l.niq = noise(128, 0.1f), l.nik = noise(128, 0.1f);
-    const size_t kv = q4_pro_bytes(SEQ), pool = q4_pool_bytes(SEQ);
-    auto cache = [&] { q4_pro_cache c; c.kv = {room<uint16_t>(kv / 2), q4_pro_bytes(PAGE) / 2, 2 * A_KV, 2 * A_HEADS, NABI_CUDA_KV_Q4}; c.calib = room<__half>(16 * 512), c.mean = room<float>(512), c.pool = room<uint8_t>(pool); return c; };
+    const size_t kv = q4_pro_bytes(SEQ, QUANT), pool = q4_pool_bytes(SEQ);
+    auto cache = [&] { q4_pro_cache c; c.kv = {room<uint16_t>(kv / 2), q4_pro_bytes(PAGE, QUANT) / 2, 2 * A_KV, 2 * A_HEADS, QUANT}; c.calib = room<__half>(16 * 512), c.mean = room<float>(512), c.pool = room<uint8_t>(pool); return c; };
     l.cache = cache(), l.tail = noise(64 * 128);
     if (p) { /* something to read before p */
         bits(l.cache.kv.data, kv), bits(l.cache.pool, pool);
-        for (size_t at = 0; at < kv; at += KV_Q4_BLOCK) for (int i = 0; i < PAGE * 4; i++) ((uint16_t *)((uint8_t *)l.cache.kv.data + at + PAGE * 64))[i] = half(0.2f * gauss());
+        for (size_t at = 0; at < kv; at += block) for (int i = 0; i < PAGE * 4; i++) ((uint16_t *)((uint8_t *)l.cache.kv.data + at + PAGE * row))[i] = half((QUANT == NABI_CUDA_KV_Q8 ? 0.01f : 0.2f) * gauss());
         for (size_t at = 0; at < pool; at += KV_Q8_BLOCK) for (int i = 0; i < PAGE * 4; i++) ((uint16_t *)(l.cache.pool + at + PAGE * 128))[i] = half(0.01f * (1 + fabsf(gauss())));
         for (int i = 0; i < 512; i++) l.cache.mean[i] = 0.3f * gauss();
     }
@@ -316,8 +339,8 @@ static void sparse_test(bulk_prefill &B, int p, bool tensor) {
     float *x = noise(MOST * 2048);
     act *codes = encode(x, 16, K);
     memcpy(B.x, x, K * 2048 * 4), memcpy(B.codes, codes, sizeof(act) * 16 * 64);
-    for (int t = 0; t < K; t++) for (int g = 0; g < 16; g++) for (int i = 0; i < 128; i++) { const act &a = codes[(t / 32 * 16 + g) * 32 + t % 32]; B.half[t * 2048 + g * 128 + i] = half(16 * a.ax * a.q[i / 32][i & 1][(i & 7) >> 1][i % 32 >> 3]); }
-    B.tensor = tensor, B.sparse(l, K, p, turn);
+    values(B, codes, K);
+    use(B, math), B.sparse(l, K, p, turn);
     /* compressed() of the runner */
     bulk_prefill R = B;
     R.tensor = false, R.codes = codes;
@@ -330,20 +353,20 @@ static void sparse_test(bulk_prefill &B, int p, bool tensor) {
     act *to = room<act>(32 * 32);
     for (int from = 0; from < K; from += a.k) {
         const int at = p + from;
-        if (at == 16) HOST_LAUNCH(A_KV, 32, q4_pro_fit_kernel(c, turn));
+        if (at == 16) HOST_LAUNCH(A_KV, 32, q4_pro_fit_kernel<QUANT>(c, turn));
         a.k = at < 16 ? min(K - from, 16 - at) : min(32, K - from), a.seen = at;
         const q4_index_args ix = {qk + from * 640, nullptr, tail, nullptr, l.nik, turn, nullptr, nullptr, nullptr, at, a.k, 0, 1e-6f};
         const put_args put = {{raw + from * 8192, l.nq, g + from * 4096, turn, a.k, 16, 256, 1, 8192, 512, 4096, at, 1e-6f}, {rk + from * 512, l.nk, nullptr, turn, a.k, 2, 256, 1, 512, 256, 512, at, 1e-6f},
                               {ix.qk, l.niq, iq + from * 512, turn, a.k, 4, 128, 1, 640, 128, 512, at, 1e-6f}, ix, rv + from * 512, c};
-        HOST_LAUNCH(a.k * 23 + (at + a.k) / 4 - at / 4, 128, put_kernel(put));
+        HOST_LAUNCH(a.k * 23 + (at + a.k) / 4 - at / 4, 128, put_kernel<QUANT>(put));
         a.iq = iq + from * 512, a.q = g + from * 4096, a.pick = pick + from * 512, a.y = raw + from * 8192, a.out = out + from * 4096, a.codes = to;
         if ((at + a.k) / 4 > 512) HOST_LAUNCH((q4_index_blocks<1, QSA_SCORE>(at, a.k)), 128, q4_index_q8_kernel<1, QSA_SCORE>(a)), HOST_LAUNCH((q4_index_blocks<1, QSA_COLLECT>(at, a.k)), 128, q4_index_q8_kernel<1, QSA_COLLECT>(a));
-        HOST_LAUNCH(a.k * A_KV * A_JOIN, 128, qsa_gather_contiguous_kernel<QSA_ATTEND>(a));
-        HOST_LAUNCH(a.k * A_HEADS, 128, qsa_gather_contiguous_kernel<QSA_JOIN>(a));
+        HOST_LAUNCH(a.k * A_KV * A_JOIN, 128, (qsa_gather_contiguous_kernel<QSA_ATTEND, QUANT>(a)));
+        HOST_LAUNCH(a.k * A_HEADS, 128, (qsa_gather_contiguous_kernel<QSA_JOIN, QUANT>(a)));
     }
     R.codes = encode(out, 32, K), R.dense(l.out, 2048, 4096, K, o);
-    printf("position %d, %s\n", p, tensor ? "binary16" : "INT8");
-    if (!tensor) {
+    printf("position %d, %s, Q%d\n", p, MATH[math], QUANT == NABI_CUDA_KV_Q8 ? 8 : 4);
+    if (math == INT) {
         same("KV cache", l.cache.kv.data, c.kv.data, kv), same("pooled keys", l.cache.pool, c.pool, pool), same("mean", l.cache.mean, c.mean, 2048);
         for (int j = 1; j <= 3; j++) same("raw index keys", l.tail + (p + K - j) % 64 * 128, tail + (p + K - j) % 64 * 128, 512);
         size_t other = 0;
@@ -351,10 +374,47 @@ static void sparse_test(bulk_prefill &B, int p, bool tensor) {
         report("chosen groups that differ", other, 0);
         codes_close("codes of the output", B.codes, R.codes, 32, K);
     }
-    close("output", B.o, o, K * 2048, 3e-2); /* binary16 products move a few values of the Q4 cache to the next code */
+    close("output", B.o, o, K * 2048, math == INT ? 2e-3 : QUANT == NABI_CUDA_KV_Q8 ? 1e-2 : 3e-2); /* binary16 products move a few values of the Q4 cache to the next code */
 }
 
-static void gram_test(bulk_prefill &B) {
+/* K tokens in one chunk, or the same ones in three: caches, states and history are the same bits, and so are the outputs of
+ * attention. The cuts fall before the calibration of the keys, inside a group of four, and inside a step of DeltaNet. */
+template <int QUANT> static void split_test(bulk_prefill &B) {
+    layer l = {};
+    l.in[0] = panels(8192, 2048), l.in[1] = panels(4096, 2048), l.out = panels(2048, 4096);
+    l.a = bf16(32 * 2048, 0.02f), l.b = bf16(32 * 2048, 0.02f), l.conv = noise(4 * 8192, 0.5f), l.rate = positive(32), l.bias = noise(32), l.norm = positive(128);
+    layer f = {};
+    f.in[0] = l.in[0], f.in[1] = panels(512, 2048), f.in[2] = panels(512, 2048), f.out = l.out;
+    f.index = bf16(640 * 2048, 0.02f), f.nq = noise(256, 0.1f), f.nk = noise(256, 0.1f), f.niq = noise(128, 0.1f), f.nik = noise(128, 0.1f);
+    const size_t kv = q4_pro_bytes(SEQ, QUANT), pool = q4_pool_bytes(SEQ);
+    float *turn = room<float>((SEQ + 1) * 64), *x = noise(MOST * 2048);
+    for (int i = 0; i <= SEQ; i++) for (int j = 0; j < 32; j++) { const float a = i * powf(1e7f, -j / 32.0f); turn[i * 64 + j] = cosf(a), turn[i * 64 + 32 + j] = sinf(a); }
+    struct result { float *o[2], *state, *past, *tail; q4_pro_cache c; } r[2];
+    use(B, INT);
+    for (int way = 0; way < 2; way++) {
+        result &to = r[way];
+        for (float *&o : to.o) o = room<float>(MOST * 2048);
+        l.state = to.state = room<float>(32 * 128 * 128), l.past = to.past = room<float>(40 * 8192), f.tail = to.tail = room<float>(64 * 128);
+        to.c.kv = {room<uint16_t>(kv / 2), q4_pro_bytes(PAGE, QUANT) / 2, 2 * A_KV, 2 * A_HEADS, QUANT}, to.c.calib = room<__half>(16 * 512), to.c.mean = room<float>(512), to.c.pool = room<uint8_t>(pool);
+        f.cache = to.c;
+        const std::vector<int> cuts = way ? std::vector<int>{0, 13, 18, K} : std::vector<int>{0, K};
+        for (size_t i = 0; i + 1 < cuts.size(); i++) {
+            const int at = cuts[i], k = cuts[i + 1] - at;
+            const act *codes = encode(x + at * 2048, 16, k);
+            auto feed = [&] { memcpy(B.x, x + at * 2048, (size_t)k * 2048 * 4), memcpy(B.codes, codes, sizeof(act) * 16 * ((k + 31) / 32 * 32)); };
+            feed(), B.linear(l, k, 0), memcpy(to.o[0] + at * 2048, B.o, (size_t)k * 2048 * 4);
+            feed(), B.template sparse<layer>(f, k, at, turn), memcpy(to.o[1] + at * 2048, B.o, (size_t)k * 2048 * 4);
+        }
+    }
+    printf("one chunk and three, Q%d\n", QUANT == NABI_CUDA_KV_Q8 ? 8 : 4);
+    same("KV cache", r[0].c.kv.data, r[1].c.kv.data, kv), same("pooled keys", r[0].c.pool, r[1].c.pool, pool), same("mean", r[0].c.mean, r[1].c.mean, 2048);
+    same("raw index keys", r[0].tail, r[1].tail, 64 * 128 * 4), same("history", r[0].past, r[1].past, 3 * 8192 * 4), same("output of attention", r[0].o[1], r[1].o[1], K * 2048 * 4);
+    close("state of DeltaNet", r[1].state, r[0].state, 32 * 128 * 128, 1e-6), close("output of DeltaNet", r[1].o[0], r[0].o[0], K * 2048, 2e-3);
+}
+
+static void gram_test(bulk_prefill &B, int math) {
+    const double most = math == GEMM ? 1e-3 : 1e-6;
+    use(B, math);
     bulk_prefill::gram_weights m = {bf16(8192 * 2048, 0.02f), bf16(2048 * 2048, 0.02f), noise(8192, 0.1f), noise(8192, 0.1f), noise(8192, 0.1f), noise(4 * 8192, 0.5f), noise((9 + 40) * 8192)};
     float *past = copy(m.past, (9 + 40) * 8192);
     q4_kept *kept = room<q4_kept>(1);
@@ -370,7 +430,7 @@ static void gram_test(bulk_prefill &B) {
         q4_ple_gate({nk, nq, value, big, k}), norm(big, m.nc, nc);
         for (int t = 0; t < k; t += 32) q4_conv_next({nc + t * 8192, past, m.conv, big + t * 8192, X + t * 8192, kept, min(32, k - t), 8192, 3}), *kept = {min(32, k - t), 0};
         printf("%d tokens\n", k);
-        close("streams", B.X, X, k * 8192, 1e-3), close("history", m.past, past + kept->past * 8192, 9 * 8192, 1e-3);
+        close("streams", B.X, X, k * 8192, most), close("history", m.past, past + kept->past * 8192, 9 * 8192, most);
     }
 }
 
@@ -379,19 +439,26 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4096; i++) one[i] = 1;
     ones = one;
     bulk_prefill B;
+    B.rests = true;
     B.start(s0, MOST, SEQ);
-    const std::string what = argv[1];
-    if (what == "flow") flow_test(B);
-    if (what == "linear-int") linear_test(B, false);
-    if (what == "linear-gemm") linear_test(B, true);
+    rest[0] = B.n_rest, rest[1] = B.z_rest, rest[2] = B.half_rest, rest[3] = B.wide_rest;
+    const std::string what = argv[1], math = argc > 2 ? argv[2] : "";
+    const int m = math == "int" ? INT : math == "gemm" ? GEMM : FULL;
+    if (what == "flow") flow_test(B, m);
+    if (what == "linear") linear_test(B, m);
     if (what == "moe") moe_test(B);
-    if (what == "gram") gram_test(B);
-    if (what.rfind("sparse-", 0) == 0) sparse_test(B, atoi(argv[2]), what == "sparse-gemm");
+    if (what == "gram") gram_test(B, m);
+    if (what == "sparse-q4") sparse_test<NABI_CUDA_KV_Q4>(B, atoi(argv[3]), m);
+    if (what == "sparse-q8") sparse_test<NABI_CUDA_KV_Q8>(B, atoi(argv[3]), m);
+    if (what == "split-q4") split_test<NABI_CUDA_KV_Q4>(B);
+    if (what == "split-q8") split_test<NABI_CUDA_KV_Q8>(B);
     return wrong ? 1 : 0;
 }
 """
 
-CASES = [("flow",), ("linear-int",), ("linear-gemm",), ("moe",), ("gram",), ("sparse-int", "0"), ("sparse-int", "9"), ("sparse-int", "2021"), ("sparse-int", "4001"), ("sparse-gemm", "0")]
+CASES = [("flow", "gemm"), ("flow", "full"), ("linear", "int"), ("linear", "gemm"), ("linear", "full"), ("moe",), ("gram", "gemm"), ("gram", "full"), ("split-q4",), ("split-q8",),
+         *(("sparse-q4", "int", p) for p in ("0", "9", "2021", "4001")), ("sparse-q4", "gemm", "0"), ("sparse-q4", "full", "0"),
+         *(("sparse-q8", "int", p) for p in ("0", "9", "4001")), ("sparse-q8", "gemm", "0"), ("sparse-q8", "full", "0")]
 
 
 def build(d, sanitize):

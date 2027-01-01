@@ -365,7 +365,7 @@ struct qsa_args {
     const float *mean;        /* [A_KV][A_DIM] of this layer, before RoPE; zeros: plain Q4_0 */
     const float *turn;        /* [positions][2][A_TURN]: cos, sin */
     const uint32_t *pages;    /* frames in position order */
-    kv_cache kv;              /* Q4_0, kv_heads = 2 * A_KV */
+    kv_cache kv;              /* Q4_0 or Q8_0, kv_heads = 2 * A_KV */
     uint8_t *pool;            /* pooled keys, blocks of kv_block(QUANT) in order */
     float *pool_tail;         /* [I_RATIO][I_DIM] the unfinished group */
     float *q;                 /* [k][A_HEADS][A_DIM] */
@@ -383,14 +383,18 @@ struct qsa_args {
     int32_t score_stride, code_stride, layer, k, seen, epoch;
 };
 
-__device__ __forceinline__ uint8_t *kv_row_block(const kv_cache &kv, uint32_t frame, int layer, int value, int half_head) {
-    return (uint8_t *)(kv.data + (size_t)frame * kv.frame) + ((size_t)(2 * layer + value) * kv.kv_heads + half_head) * KV_Q4_BLOCK;
+template <int QUANT = NABI_CUDA_KV_Q4> __device__ __forceinline__ uint8_t *kv_row_block(const kv_cache &kv, uint32_t frame, int layer, int value, int half_head) {
+    return (uint8_t *)(kv.data + (size_t)frame * kv.frame) + ((size_t)(2 * layer + value) * kv.kv_heads + half_head) * kv_block(QUANT);
 }
 template <int QUANT> __device__ __forceinline__ void put_row(uint8_t *block, int slot, const float x[4], int lane) {
     if (QUANT == NABI_CUDA_KV_Q4) {
 #pragma unroll
         for (int j = 0; j < 4; j++)
             kv_put_q4(block + slot * (DIM / 2) + 16 * j, (__half *)(block + PAGE * (DIM / 2)) + slot * KV_GROUPS + j, x[j], lane);
+    } else if (QUANT == NABI_CUDA_KV_Q8) {
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            kv_put_q8((int8_t *)block + slot * DIM + 32 * j, (__half *)(block + PAGE * DIM) + slot * KV_GROUPS + j, x[j], lane);
     } else
 #pragma unroll
         for (int j = 0; j < 4; j++) ((__half *)block)[slot * DIM + 32 * j + lane] = __float2half_rn(x[j]);
@@ -643,7 +647,7 @@ __global__ void qsa_index_kernel(qsa_args a, int score_blocks, int collect_block
 /* Blocks: k * A_KV * A_PARTS / 4 that attend (a warp per token, key head and share of the groups), then
  * k * A_HEADS that join the shares, apply the output gate and make two groups of codes for o_proj. */
 enum { QSA_FLOW, QSA_ATTEND, QSA_JOIN, QSA_CONTIG_FLOW };
-template <int ROLE>
+template <int ROLE, int QUANT = NABI_CUDA_KV_Q4>
 __device__ __forceinline__ void qsa_gather(const qsa_args &a, int b) {
     constexpr bool fused = ROLE == QSA_FLOW || ROLE == QSA_CONTIG_FLOW;
     const int lane = threadIdx.x & 31, attend = a.k * A_KV * A_PARTS / (BLOCK / 32);
@@ -671,22 +675,22 @@ __device__ __forceinline__ void qsa_gather(const qsa_args &a, int b) {
             const int used = c < picks ? I_RATIO : seen % I_RATIO;
             const uint32_t page = g / (PAGE / I_RATIO), frame = ROLE == QSA_FLOW ? a.pages[page] : page;
             const int r0 = g % (PAGE / I_RATIO) * I_RATIO;
-            const uint8_t *keys = kv_row_block(a.kv, frame, a.layer, 0, 2 * kv_head);
-            const uint8_t *values = kv_row_block(a.kv, frame, a.layer, 1, 2 * kv_head);
+            const uint8_t *keys = kv_row_block<QUANT>(a.kv, frame, a.layer, 0, 2 * kv_head);
+            const uint8_t *values = kv_row_block<QUANT>(a.kv, frame, a.layer, 1, 2 * kv_head);
             const float *turn = a.turn + (size_t)g * I_RATIO * 2 * A_TURN + lane;
             uint2 kb[I_RATIO][2], vb[I_RATIO][2];
 #pragma unroll
             for (int r = 0; r < I_RATIO; r++)
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
-                    kb[r][h] = kv_load<NABI_CUDA_KV_Q4>(keys + h * KV_Q4_BLOCK, r0 + r, lane);
-                    vb[r][h] = kv_load<NABI_CUDA_KV_Q4>(values + h * KV_Q4_BLOCK, r0 + r, lane);
+                    kb[r][h] = kv_load<QUANT>(keys + h * kv_block(QUANT), r0 + r, lane);
+                    vb[r][h] = kv_load<QUANT>(values + h * kv_block(QUANT), r0 + r, lane);
                 }
             float w[A_SHARE][I_RATIO];
 #pragma unroll
             for (int r = 0; r < I_RATIO; r++) {
                 float k[8];
-                kv_unpack<NABI_CUDA_KV_Q4>(kb[r][0], k), kv_unpack<NABI_CUDA_KV_Q4>(kb[r][1], k + 4);
+                kv_unpack<QUANT>(kb[r][0], k), kv_unpack<QUANT>(kb[r][1], k + 4);
                 const float cosine = turn[r * 2 * A_TURN], sine = turn[r * 2 * A_TURN + A_TURN];
 #pragma unroll
                 for (int s = 0; s < A_SHARE; s++) {
@@ -716,7 +720,7 @@ __device__ __forceinline__ void qsa_gather(const qsa_args &a, int b) {
             for (int r = 0; r < I_RATIO; r++) {
                 if (r >= used) break;
                 float x[8];
-                kv_unpack<NABI_CUDA_KV_Q4>(vb[r][0], x), kv_unpack<NABI_CUDA_KV_Q4>(vb[r][1], x + 4);
+                kv_unpack<QUANT>(vb[r][0], x), kv_unpack<QUANT>(vb[r][1], x + 4);
 #pragma unroll
                 for (int s = 0; s < A_SHARE; s++)
 #pragma unroll
@@ -788,8 +792,8 @@ __device__ __forceinline__ void qsa_gather(const qsa_args &a, int b) {
     }
 }
 __global__ void qsa_gather_kernel(qsa_args a, int first) { qsa_gather<QSA_FLOW>(a, blockIdx.x + first); }
-template <int ROLE>
-__global__ void qsa_gather_contiguous_kernel(qsa_args a) { qsa_gather<ROLE>(a, blockIdx.x); }
+template <int ROLE, int QUANT = NABI_CUDA_KV_Q4>
+__global__ void qsa_gather_contiguous_kernel(qsa_args a) { qsa_gather<ROLE, QUANT>(a, blockIdx.x); }
 
 } /* namespace */
 

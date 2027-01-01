@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -117,9 +118,50 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(engine.call_args.args[0].max_seq, 524288)
             self.assertEqual([c.kwargs["spec"] for c in engine.return_value.generate.call_args_list], [0, 1, 2, 3])
 
+    def test_prokv_q8_and_prefill_math_reach_the_engine(self):
+        for kv in ("pro-q4", "pro-q8", "fp32"):
+            for math in ("gemm", "full", "int"):
+                with self.subTest(kv=kv, math=math), mock.patch.object(run, "tokenizer") as tok, mock.patch.object(run.subprocess, "Popen") as popen:
+                    tok.return_value.encode.return_value.ids = [1, 2]
+                    tok.return_value.decode.return_value = "hi"
+                    popen.return_value.stdout.readline.side_effect = [json.dumps({"kv": kv}), json.dumps({"ids": [3]})]
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        self.invoke("chat", "--tokenizer", "tok", "--prompt", "hello", "--kv", kv, "--prefill-chunk", "1024", "--prefill-math", math)
+                    argv = popen.call_args.args[0]
+                    got = dict(zip(argv[1::2], argv[2::2]))
+                    self.assertEqual([got[k] for k in ("--kv", "--prefill-chunk", "--prefill-math")], [kv, "1024", math])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.invoke("chat", "--tokenizer", "tok", "--prompt", "hello", "--kv", "pro-q6")
+
+    def test_device_comes_from_the_caller(self):
+        # The engine inherits the environment of the launcher, which used to pin card 1.
+        seen = []
+        def handler(a):
+            seen.append(run.os.environ.get("CUDA_VISIBLE_DEVICES"))
+        args = ["--tokenizer", "tok", "--prompt", "hello"]
+        with mock.patch.object(run, "chat_command", side_effect=handler):
+            for before, flags in (("3", []), ("3", ["--device", "0"]), (None, ["--device", "2"]), (None, [])):
+                with mock.patch.dict(run.os.environ):
+                    run.os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                    if before:
+                        run.os.environ["CUDA_VISIBLE_DEVICES"] = before
+                    self.invoke("chat", *args, *flags)
+        self.assertEqual(seen, ["3", "0", "2", None])
+
+    def test_import_leaves_the_visible_devices_alone(self):
+        code = f"import sys, os; sys.path.insert(0, {str(Path(run.__file__).parent)!r}); import qwen4_run; print(os.environ.get('CUDA_VISIBLE_DEVICES'))"
+        for value in ("0", "GPU-abc", None):
+            env = {k: v for k, v in run.os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+            if value:
+                env["CUDA_VISIBLE_DEVICES"] = value
+            out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out.strip(), str(value))
+
     def test_prokv_projection_uses_packed_rows(self):
         self.assertEqual(run.pass_bytes(1, 2048) - run.pass_bytes(1, 2048, kv="pro-q4"), 10 * 2048 * (4096 - 576))
         self.assertEqual(run.pass_bytes(4, 8192, kv="pro-q4") - run.pass_bytes(4, 4096, kv="pro-q4"), 10 * 1024 * 136)
+        self.assertEqual(run.pass_bytes(1, 2048) - run.pass_bytes(1, 2048, kv="pro-q8"), 10 * 2048 * (4096 - 1088))
+        self.assertEqual(run.pass_bytes(4, 8192, kv="pro-q8") - run.pass_bytes(4, 4096, kv="pro-q8"), 10 * 1024 * 136)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 /*
- * The Qwen4 runner's persistent sparse state. A layer owns contiguous Q4 frames
- * (no page table) and Q8 pooled index keys. Only the current pass is FP32.
+ * The Qwen4 runner's persistent sparse state. A layer owns contiguous Q4 or Q8 frames
+ * (QUANT, no page table) and Q8 pooled index keys. Only the current pass is FP32.
  */
 #ifndef NABI_QWEN4_PROKV_CUH
 #define NABI_QWEN4_PROKV_CUH
@@ -24,14 +24,14 @@ struct q4_pro_cache {
     uint8_t *pool;  /* [ceil(groups / PAGE)][KV_Q8_BLOCK] */
 };
 
-__host__ inline size_t q4_pro_bytes(int positions) {
-    return (size_t)((positions + PAGE - 1) / PAGE) * 2 * A_KV * 2 * KV_Q4_BLOCK;
+__host__ inline size_t q4_pro_bytes(int positions, int quant = NABI_CUDA_KV_Q4) {
+    return (size_t)((positions + PAGE - 1) / PAGE) * 2 * A_KV * 2 * kv_block(quant);
 }
 __host__ inline size_t q4_pool_bytes(int positions) {
     return (size_t)((positions / I_RATIO + PAGE - 1) / PAGE) * KV_Q8_BLOCK;
 }
 
-__device__ __forceinline__ void q4_pro_store(kv_cache kv, const float *rope, int p, int h, int value,
+template <int QUANT> __device__ __forceinline__ void q4_pro_store(kv_cache kv, const float *rope, int p, int h, int value,
                                                int lane, float x[8]) {
     if (!value) {
         const float *turn = rope + (size_t)p * Q4_ROPE_DIM;
@@ -41,13 +41,13 @@ __device__ __forceinline__ void q4_pro_store(kv_cache kv, const float *rope, int
     }
 #pragma unroll
     for (int i = 0; i < 2; i++)
-        put_row<NABI_CUDA_KV_Q4>(kv_row_block(kv, p / PAGE, 0, value, 2 * h + i), p % PAGE, x + 4 * i, lane);
+        put_row<QUANT>(kv_row_block<QUANT>(kv, p / PAGE, 0, value, 2 * h + i), p % PAGE, x + 4 * i, lane);
 }
 
 /* One block per token and KV head. Normalize before centering or rotating,
  * with the same reduction as the reference. Two warps then pack K and V.
  * The calibration keys use the same precision as the later refit. */
-__device__ __forceinline__ void q4_pro_put_block(q4_pro_cache cache, q4_norm_args key, const float *values, int b) {
+template <int QUANT = NABI_CUDA_KV_Q4> __device__ __forceinline__ void q4_pro_put_block(q4_pro_cache cache, q4_norm_args key, const float *values, int b) {
     __shared__ float normalized[A_DIM];
     const int t = b / A_KV, h = b % A_KV, p = key.pos + t;
     const float *rope = key.rope;
@@ -72,12 +72,12 @@ __device__ __forceinline__ void q4_pro_put_block(q4_pro_cache cache, q4_norm_arg
             } else x[j] -= cache.mean[i];
         }
     }
-    q4_pro_store(cache.kv, rope, p, h, value, lane, x);
+    q4_pro_store<QUANT>(cache.kv, rope, p, h, value, lane, x);
 }
 
 /* Called before attending to position 16 (zero based). Even for a 32-token
  * prefill, the first 16 queries have already attended to uncentered keys. */
-__global__ void q4_pro_fit_kernel(q4_pro_cache cache, const float *rope) {
+template <int QUANT = NABI_CUDA_KV_Q4> __global__ void q4_pro_fit_kernel(q4_pro_cache cache, const float *rope) {
     const int h = blockIdx.x, lane = threadIdx.x;
     const __half *from = cache.calib + h * A_DIM + lane;
     float mean[8] = {};
@@ -90,7 +90,7 @@ __global__ void q4_pro_fit_kernel(q4_pro_cache cache, const float *rope) {
         float x[8];
 #pragma unroll
         for (int j = 0; j < 8; j++) x[j] = __half2float(from[t * Q4_KV_WIDTH + j * 32]) - mean[j];
-        q4_pro_store(cache.kv, rope, t, h, 0, lane, x);
+        q4_pro_store<QUANT>(cache.kv, rope, t, h, 0, lane, x);
     }
 }
 

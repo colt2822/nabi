@@ -12,7 +12,11 @@
  *   sparse attention     a block per token and key head, without intermediate results in memory
  *
  * Decoding uses none of this. What a chunk leaves behind (states, caches, history of the convolutions) is what the other
- * passes expect. The results are not their bits: binary16 products and another order of sums differ by rounding.
+ * passes expect. The results are not their bits: binary16 products and another order of sums differ by rounding. The codes of
+ * the next block amplify any such difference: setting the last bit of the embeddings (1e-7) moves the logits of the other
+ * passes as far as a chunk does (KL 0.02 after 4,096 tokens). So the default is the fast one. With `rests` an input of a binary16
+ * product is two numbers, the rounded value and what the rounding left (BULK_REST times as large), each with its own product
+ * into the same FP32 sums: the error of a product falls from 3e-4 to 2e-7, that of the logits does not.
  * Needs tensor cores to be worth it, so sm_61 builds leave it out.
  */
 #ifndef NABI_QWEN4_PREFILL_CUH
@@ -31,7 +35,8 @@ enum {
     BULK_TILE = WIDE,  /* tokens of an expert that a block takes together; also of a slice of codes */
     BULK_SPAN = 128,   /* tokens whose index scores are in memory at a time */
     BULK_RANK = 16,    /* tokens of a step of DeltaNet */
-    BULK_UP = 16       /* inputs of binary16 products are 16 times the value: small ones keep their bits */
+    BULK_UP = 16,      /* inputs of binary16 products are 16 times the value: small ones keep their bits */
+    BULK_REST = 2048   /* factor of the second part of a value: at most half as large as the first */
 };
 
 __device__ __forceinline__ uint16_t bulk_half(float x) {
@@ -42,6 +47,13 @@ __device__ __forceinline__ float bulk_float(uint16_t x) { return __half2float(*(
 __device__ __forceinline__ uint2 bulk_half4(float a, float b, float c, float d) {
     return make_uint2(bulk_half(a) | (uint32_t)bulk_half(b) << 16, bulk_half(c) | (uint32_t)bulk_half(d) << 16);
 }
+
+/* x = first + rest / BULK_REST, to about 22 bits. An infinity or a NaN stays in the first part. */
+__device__ __forceinline__ uint16_t bulk_rest(float x, uint16_t first) {
+    const float r = (x - bulk_float(first)) * (float)BULK_REST;
+    return fabsf(r) <= 65504.0f ? bulk_half(r) : (uint16_t)0;
+}
+__device__ __forceinline__ float bulk_both(uint16_t first, uint16_t rest) { return bulk_float(first) + bulk_float(rest) * (1.0f / BULK_REST); }
 
 /* ---- matrices ---------------------------------------------------------------------------------------------- */
 
@@ -58,8 +70,9 @@ template <bool HALF> __global__ void bulk_convert_kernel(const uint16_t *in, voi
     }
 }
 
-/* Panels to a binary16 matrix [32 * outs][128 * groups]. A block per panel, a thread per row and 32 inputs. */
-__global__ void bulk_expand_kernel(const panel3<2> *panels, int groups, int outs, uint16_t *to) {
+/* Panels to a binary16 matrix [32 * outs][128 * groups], and if wanted what its rounding left. A block per panel, a thread per
+ * row and 32 inputs. */
+__global__ void bulk_expand_kernel(const panel3<2> *panels, int groups, int outs, uint16_t *to, uint16_t *rest) {
     const int g = blockIdx.x / outs, o = blockIdx.x % outs, row = threadIdx.x >> 2, h = threadIdx.x >> 1 & 1, w = threadIdx.x & 1;
     const panel3<2> *p = panels + blockIdx.x;
     const uint2 m = ((const uint2 *)p->code[1][row & 7][row >> 3])[h];
@@ -69,7 +82,8 @@ __global__ void bulk_expand_kernel(const panel3<2> *panels, int groups, int outs
     s = (s & 0xf0f0f0f0u) | (z << 2 & 0x0f0f0f0fu);
     const uint32_t word[4] = {x, y, z, s};
     const float scale = bulk_float(p->scale[h][row]) * 0.0625f;
-    uint2 *out = (uint2 *)(to + ((size_t)o * NABI_ROWS + row) * groups * NABI_COLS + g * NABI_COLS + 64 * h + 32 * w);
+    const size_t at = ((size_t)o * NABI_ROWS + row) * groups * NABI_COLS + g * NABI_COLS + 64 * h + 32 * w;
+    uint2 *out = (uint2 *)(to + at);
 #pragma unroll
     for (int octet = 0; octet < 4; octet++) {
         float v[8];
@@ -80,13 +94,16 @@ __global__ void bulk_expand_kernel(const panel3<2> *panels, int groups, int outs
             v[b] = scale * (float)(int)(int8_t)(uint8_t)((byte & 0xe0u) | 0x10u);
         }
         out[2 * octet] = bulk_half4(v[0], v[1], v[2], v[3]), out[2 * octet + 1] = bulk_half4(v[4], v[5], v[6], v[7]);
+        if (rest)
+#pragma unroll
+            for (int b = 0; b < 8; b++) rest[at + 8 * octet + b] = bulk_rest(v[b], bulk_half(v[b]));
     }
 }
 
 /* ---- activations -------------------------------------------------------------------------------------------- */
 
-/* The last part of act_group(): transform, INT8 codes, and the rounded values as binary16. Either output may be missing. */
-__device__ __forceinline__ void bulk_round(float z[4], int lane, float factor, act *out, uint16_t *half) {
+/* The last part of act_group(): transform, INT8 codes, and the rounded values as binary16. Any output may be missing. */
+__device__ __forceinline__ void bulk_round(float z[4], int lane, float factor, act *out, uint16_t *half, uint16_t *rest) {
     fwht128(z, lane);
     float top = 0;
 #pragma unroll
@@ -103,7 +120,10 @@ __device__ __forceinline__ void bulk_round(float z[4], int lane, float factor, a
     for (int j = 0; j < 4; j++) {
         const int q = zero ? 0 : (int)fmaxf(-(float)NABI3_QMAX, fminf((float)NABI3_QMAX, rintf(z[j] / scale)));
         if (out) out->q[j][lane & 1][(lane & 7) >> 1][lane >> 3] = (int8_t)q;
-        if (half) half[32 * j + lane] = bulk_half((float)q * ax * (float)BULK_UP);
+        const float v = (float)q * ax * (float)BULK_UP;
+        const uint16_t first = bulk_half(v);
+        if (half) half[32 * j + lane] = first;
+        if (rest) rest[32 * j + lane] = bulk_rest(v, first);
     }
     if (out && lane == 0) out->sum = 0, out->ax = ax * factor, out->sq = 0;
 }
@@ -114,12 +134,12 @@ __device__ __forceinline__ act *bulk_code(act *codes, int groups, int t, int g) 
 
 /* ---- hyper-connections --------------------------------------------------------------------------------------- */
 
-/* q4_hc_norm_block for all tokens, with a binary16 result. */
+/* q4_hc_norm_block for all tokens, with a result in two parts. */
 struct bulk_norm_args {
     float *h;                   /* [k][4][2048] */
     const float *y, *weight;    /* what the streams are owed: [k][2048], [k][4] */
     const float *norm;
-    uint16_t *n;                /* [k][4][2048] */
+    uint16_t *n, *rest;         /* [k][4][2048] */
     int32_t owed;
 };
 __global__ void bulk_norm_kernel(bulk_norm_args a) {
@@ -136,20 +156,30 @@ __global__ void bulk_norm_kernel(bulk_norm_args a) {
     }
     const float inv = q4_inv_sqrt(q4_add(__fdiv_rn(q4_block_sum(sq, part), (float)Q4_HIDDEN), 1e-6f));
 #pragma unroll
-    for (int j = 0; j < EACH; j++)
-        a.n[(size_t)b * Q4_HIDDEN + 128 * j + i] = bulk_half(q4_mul(q4_mul(v[j], inv), q4_add(1.0f, a.norm[s * Q4_HIDDEN + 128 * j + i])));
+    for (int j = 0; j < EACH; j++) {
+        const float x = q4_mul(q4_mul(v[j], inv), q4_add(1.0f, a.norm[s * Q4_HIDDEN + 128 * j + i]));
+        const size_t at = (size_t)b * Q4_HIDDEN + 128 * j + i;
+        const uint16_t first = bulk_half(x);
+        a.n[at] = first;
+        if (a.rest) a.rest[at] = bulk_rest(x, first);
+    }
 }
 /* [k][260] products, the 256 of z first, to z and the weights of the coming output. A block per token. */
 enum { BULK_LOW = Q4_RANK + Q4_STREAMS };
-__global__ void bulk_low_kernel(const float *y, uint16_t *z, float *weight) {
+__global__ void bulk_low_kernel(const float *y, uint16_t *z, uint16_t *rest, float *weight) {
     const int t = blockIdx.x, i = threadIdx.x;
     y += (size_t)t * BULK_LOW;
 #pragma unroll
-    for (int j = 0; j < Q4_RANK; j += 128) z[(size_t)t * Q4_RANK + j + i] = bulk_half(q4_post(y[j + i], Q4_SILU_4TH));
+    for (int j = 0; j < Q4_RANK; j += 128) {
+        const float x = q4_post(y[j + i], Q4_SILU_4TH);
+        const uint16_t first = bulk_half(x);
+        z[(size_t)t * Q4_RANK + j + i] = first;
+        if (rest) rest[(size_t)t * Q4_RANK + j + i] = bulk_rest(x, first);
+    }
     if (i < Q4_STREAMS) weight[(size_t)t * Q4_STREAMS + i] = q4_post(y[Q4_RANK + i], Q4_INJECT);
 }
 /* Mixture of the streams and its codes: a warp per token and 128 channels. */
-struct bulk_mix_args { const uint16_t *v, *n; float *x; act *codes; uint16_t *half; };
+struct bulk_mix_args { const float *v; const uint16_t *n, *n_rest; float *x; act *codes; uint16_t *half, *rest; };
 __global__ void bulk_mix_kernel(bulk_mix_args a) {
     enum { GROUPS = Q4_HIDDEN / 128 };
     const int unit = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31, t = unit / GROUPS, g = unit % GROUPS;
@@ -159,21 +189,25 @@ __global__ void bulk_mix_kernel(bulk_mix_args a) {
         const size_t at = (size_t)t * Q4_WIDE + g * 128 + 32 * j + lane;
         float e[Q4_STREAMS];
 #pragma unroll
-        for (int s = 0; s < Q4_STREAMS; s++) e[s] = bulk_float(a.n[at + s * Q4_HIDDEN]) / (1.0f + expf(-bulk_float(a.v[at + s * Q4_HIDDEN])));
+        for (int s = 0; s < Q4_STREAMS; s++) e[s] = (a.n_rest ? bulk_both(a.n[at + s * Q4_HIDDEN], a.n_rest[at + s * Q4_HIDDEN]) : bulk_float(a.n[at + s * Q4_HIDDEN])) / (1.0f + expf(-a.v[at + s * Q4_HIDDEN]));
         x[j] = ((e[0] + e[1]) + (e[2] + e[3])) * 0.25f;
         a.x[(size_t)unit * 128 + 32 * j + lane] = x[j];
     }
-    bulk_round(x, lane, 1, a.codes ? bulk_code(a.codes, GROUPS, t, g) : nullptr, a.half ? a.half + (size_t)unit * 128 : nullptr);
+    bulk_round(x, lane, 1, a.codes ? bulk_code(a.codes, GROUPS, t, g) : nullptr, a.half ? a.half + (size_t)unit * 128 : nullptr, a.rest ? a.rest + (size_t)unit * 128 : nullptr);
 }
 
-/* FP32 to binary16, BULK_UP times as large. 4,096 elements a block. */
-__global__ void bulk_narrow_kernel(const float *in, uint16_t *out, size_t n) {
+/* FP32 to binary16 in two parts, BULK_UP times as large. 4,096 elements a block. */
+__global__ void bulk_narrow_kernel(const float *in, uint16_t *out, uint16_t *rest, size_t n) {
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         const size_t at = ((size_t)blockIdx.x * 4 + i) * 256 + threadIdx.x;
         if (at * 4 >= n) continue;
         const float4 v = ((const float4 *)in)[at];
-        ((uint2 *)out)[at] = bulk_half4(v.x * BULK_UP, v.y * BULK_UP, v.z * BULK_UP, v.w * BULK_UP);
+        const float x[4] = {v.x * BULK_UP, v.y * BULK_UP, v.z * BULK_UP, v.w * BULK_UP};
+        ((uint2 *)out)[at] = bulk_half4(x[0], x[1], x[2], x[3]);
+        if (rest)
+#pragma unroll
+            for (int j = 0; j < 4; j++) rest[at * 4 + j] = bulk_rest(x[j], bulk_half(x[j]));
     }
 }
 
@@ -405,13 +439,13 @@ __global__ void bulk_gdn_step_kernel(bulk_gdn_args a) {
 }
 
 /* The output of DeltaNet and its codes, as gdn_out_codes_kernel. */
-__global__ void bulk_gdn_out_kernel(q4_gdn_args a, act *codes, uint16_t *half) {
+__global__ void bulk_gdn_out_kernel(q4_gdn_args a, act *codes, uint16_t *half, uint16_t *rest) {
     q4_gdn_out_block(a, blockIdx.x);
     const int unit = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31, t = unit / Q4_VALUE_HEADS, g = unit % Q4_VALUE_HEADS;
     float z[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) z[j] = a.y[(size_t)unit * 128 + 32 * j + lane];
-    bulk_round(z, lane, 1, codes ? bulk_code(codes, Q4_VALUE_HEADS, t, g) : nullptr, half ? half + (size_t)unit * 128 : nullptr);
+    bulk_round(z, lane, 1, codes ? bulk_code(codes, Q4_VALUE_HEADS, t, g) : nullptr, half ? half + (size_t)unit * 128 : nullptr, rest ? rest + (size_t)unit * 128 : nullptr);
 }
 
 /* ---- experts ---------------------------------------------------------------------------------------------------- */
@@ -624,7 +658,7 @@ __global__ void bulk_glu_kernel(bulk_moe a) {
         const float s = gate[32 * j];
         z[j] = gate[F_INTER + 32 * j] * (s / (1.0f + expf(-s)));
     }
-    bulk_round(z, lane, a.share[entry], bulk_code(a.down_codes, F_DOWN_GROUPS, entry, g), nullptr);
+    bulk_round(z, lane, a.share[entry], bulk_code(a.down_codes, F_DOWN_GROUPS, entry, g), nullptr, nullptr);
 }
 /* The nine outputs of a token. */
 __global__ void bulk_join_kernel(bulk_moe a) {
@@ -713,11 +747,11 @@ template <int K> __global__ void bulk_score_kernel(qsa_args a, int blocks) {
 /* sparse_put_kernel of the runner without its limit of 32 tokens. That comes from the ring of raw index keys, which here is
  * written by another launch, after the pooled keys have read it, and only for the last tokens. */
 struct bulk_put_args { q4_norm_args q, key, iq; q4_index_args index; const float *value; q4_pro_cache cache; };
-__global__ void bulk_put_kernel(bulk_put_args a) {
+template <int QUANT> __global__ void bulk_put_kernel(bulk_put_args a) {
     const int k = a.index.k;
     int b = blockIdx.x;
     if (b < 16 * k) return q4_norm_block(a.q, b);
-    if ((b -= 16 * k) < 2 * k) return q4_pro_put_block(a.cache, a.key, a.value, b);
+    if ((b -= 16 * k) < 2 * k) return q4_pro_put_block<QUANT>(a.cache, a.key, a.value, b);
     if ((b -= 2 * k) < 4 * k) return q4_norm_block(a.iq, b);
     q4_pool_q8_block(a.index, a.cache.pool, b - 4 * k);
 }
@@ -732,7 +766,7 @@ struct bulk_attend_args {
     const int32_t *pick; /* [k][512] */
     kv_cache kv;
     act *codes;
-    uint16_t *half;    /* [k][4096] */
+    uint16_t *half, *rest; /* [k][4096] */
     int32_t seen, first; /* tokens before the chunk; the first token of this launch */
 };
 template <int N> __device__ __forceinline__ float bulk_sum(const float q[A_SHARE][8], const float k[I_RATIO][8], const float ca[A_SHARE],
@@ -748,7 +782,7 @@ template <int N> __device__ __forceinline__ float bulk_sum(const float q[A_SHARE
         return a + __shfl_xor_sync(0xffffffffu, b, N / 2);
     }
 }
-__global__ void __launch_bounds__(256) bulk_attend_kernel(bulk_attend_args a) {
+template <int QUANT> __global__ void __launch_bounds__(256) bulk_attend_kernel(bulk_attend_args a) {
     enum { WARPS = 8, ROWS = I_RATIO };
     static_assert(A_SHARE * ROWS == 32, "a lane per score");
     __shared__ float4 weight[WARPS][ROWS + 1][A_SHARE / 4]; /* and the factor of what came before */
@@ -773,7 +807,7 @@ __global__ void __launch_bounds__(256) bulk_attend_kernel(bulk_attend_args a) {
     for (int c = chunks * warp / WARPS, end = chunks * (warp + 1) / WARPS; c < end; c++) {
         const int g = c == picks ? groups : groups <= I_BUDGET ? c : a.pick[(size_t)t * I_BUDGET + c], used = c < picks ? (int)ROWS : seen % ROWS;
         const int page = g / (PAGE / ROWS), r0 = g % (PAGE / ROWS) * ROWS;
-        const uint8_t *keys = kv_row_block(a.kv, page, 0, 0, 2 * kv_head), *values = kv_row_block(a.kv, page, 0, 1, 2 * kv_head);
+        const uint8_t *keys = kv_row_block<QUANT>(a.kv, page, 0, 0, 2 * kv_head), *values = kv_row_block<QUANT>(a.kv, page, 0, 1, 2 * kv_head);
         const float *turn = a.turn + (size_t)g * ROWS * 2 * A_TURN + lane;
         uint2 kb[ROWS][2], vb[ROWS][2];
         float k[ROWS][8], cosine[ROWS], sine[ROWS];
@@ -781,13 +815,13 @@ __global__ void __launch_bounds__(256) bulk_attend_kernel(bulk_attend_args a) {
         for (int r = 0; r < ROWS; r++) {
 #pragma unroll
             for (int h = 0; h < 2; h++) {
-                kb[r][h] = kv_load<NABI_CUDA_KV_Q4>(keys + h * KV_Q4_BLOCK, r0 + (r ^ row), lane);
-                vb[r][h] = kv_load<NABI_CUDA_KV_Q4>(values + h * KV_Q4_BLOCK, r0 + r, lane);
+                kb[r][h] = kv_load<QUANT>(keys + h * kv_block(QUANT), r0 + (r ^ row), lane);
+                vb[r][h] = kv_load<QUANT>(values + h * kv_block(QUANT), r0 + r, lane);
             }
             cosine[r] = turn[(r ^ row) * 2 * A_TURN], sine[r] = turn[(r ^ row) * 2 * A_TURN + A_TURN];
         }
 #pragma unroll
-        for (int r = 0; r < ROWS; r++) kv_unpack_fast<NABI_CUDA_KV_Q4>(kb[r][0], k[r]), kv_unpack_fast<NABI_CUDA_KV_Q4>(kb[r][1], k[r] + 4);
+        for (int r = 0; r < ROWS; r++) kv_unpack_fast<QUANT>(kb[r][0], k[r]), kv_unpack_fast<QUANT>(kb[r][1], k[r] + 4);
         float score = bulk_sum<32>(q, k, ca, cb, cosine, sine, 0) * 0.0625f; /* 1 / sqrt(256) */
         if (row >= used) score = -INFINITY;
         float high = fmaxf(score, __shfl_xor_sync(0xffffffffu, score, 1));
@@ -815,7 +849,7 @@ __global__ void __launch_bounds__(256) bulk_attend_kernel(bulk_attend_args a) {
         for (int r = 0; r < ROWS; r++) {
             if (r >= used) break;
             float x[8];
-            kv_unpack_fast<NABI_CUDA_KV_Q4>(vb[r][0], x), kv_unpack_fast<NABI_CUDA_KV_Q4>(vb[r][1], x + 4);
+            kv_unpack_fast<QUANT>(vb[r][0], x), kv_unpack_fast<QUANT>(vb[r][1], x + 4);
 #pragma unroll
             for (int s = 0; s < A_SHARE; s++)
 #pragma unroll
@@ -848,7 +882,8 @@ __global__ void __launch_bounds__(256) bulk_attend_kernel(bulk_attend_args a) {
         float z[4];
 #pragma unroll
         for (int j = 0; j < 4; j++) z[j] = result[g / 2][g % 2 * 128 + 32 * j + lane];
-        bulk_round(z, lane, 1, a.codes ? bulk_code(a.codes, 2 * A_HEADS, t, at / 128) : nullptr, a.half ? a.half + (size_t)t * (A_HEADS * A_DIM) + at : nullptr);
+        bulk_round(z, lane, 1, a.codes ? bulk_code(a.codes, 2 * A_HEADS, t, at / 128) : nullptr, a.half ? a.half + (size_t)t * (A_HEADS * A_DIM) + at : nullptr,
+                   a.rest ? a.rest + (size_t)t * (A_HEADS * A_DIM) + at : nullptr);
     }
 }
 
@@ -865,9 +900,10 @@ struct bulk_prefill {
     cublasHandle_t blas = nullptr;
     int most = 0, stride = 0;   /* tokens of a chunk; scores of a token */
     bool tensor = true;         /* dense projections by cublasGemmEx; otherwise by gemv3_wide_kernel, 32 tokens at a time */
+    bool rests = false;         /* products by cublasGemmEx also with the rests of inputs, dense ones with those of weights */
     size_t bytes = 0;
-    float *X, *D, *e, *low, *w, *x, *o, *raw, *small, *big, *gates, *g, *iq, *scores, *wide32;
-    uint16_t *n, *z, *v, *half, *wide16;
+    float *X, *D, *e, *low, *w, *x, *o, *raw, *small, *big, *gates, *g, *iq, *scores, *wide32, *v;
+    uint16_t *n, *z, *half, *wide16, *n_rest = nullptr, *z_rest = nullptr, *half_rest = nullptr, *wide_rest = nullptr; /* see bulk_rest() */
     act *codes;
     int32_t *pick;
     qsa_args index = {};
@@ -888,7 +924,9 @@ struct bulk_prefill {
         X = take<float>(k * Q4_WIDE), D = take<float>(k * Q4_WIDE), e = take<float>((k + 1) * 2048), low = take<float>(k * BULK_LOW), w = take<float>(k * 4);
         x = take<float>(k * 2048), o = take<float>(k * 2048), raw = take<float>(k * 12288), small = take<float>(k * 640), big = take<float>(k * Q4_LINEAR_WIDE);
         gates = take<float>(k * 64), g = take<float>(k * 4096), iq = take<float>(k * 512);
-        n = take<uint16_t>(k * Q4_WIDE), z = take<uint16_t>(k * Q4_RANK), v = take<uint16_t>(k * Q4_WIDE), half = take<uint16_t>(k * 4096);
+        n = take<uint16_t>(k * Q4_WIDE), z = take<uint16_t>(k * Q4_RANK), v = take<float>(k * Q4_WIDE), half = take<uint16_t>(k * 4096);
+        if (rests) n_rest = take<uint16_t>(k * Q4_WIDE), z_rest = take<uint16_t>(k * Q4_RANK), half_rest = take<uint16_t>(k * 4096);
+        if (rests && tensor) wide_rest = take<uint16_t>((size_t)8192 * 2048);
         wide16 = take<uint16_t>((size_t)8192 * 2048), wide32 = take<float>(640 * 2048);
         codes = take<act>(k * 32), pick = take<int32_t>(k * Q4_BUDGET);
         index.scores = take<float>((size_t)BULK_SPAN * stride), index.cand = take<int32_t>((size_t)BULK_SPAN * stride);
@@ -900,16 +938,22 @@ struct bulk_prefill {
         /* cuBLAS loads its code at the first product of a kind, a third of a second in all: not while somebody waits for a prompt */
         for (int rows : {8192, 4096, 2048, 512}) if (tensor) gemm(wide16, CUDA_R_16F, rows, rows == 2048 ? 4096 : 2048, half, 1, raw, CUDA_R_32F, most);
         gemm(wide16, CUDA_R_16F, 2048, 2048, half, 1, raw, CUDA_R_32F, most);
-        gemm(wide16, CUDA_R_16F, BULK_LOW, Q4_WIDE, n, 1, low, CUDA_R_32F, most), gemm(wide16, CUDA_R_16F, Q4_WIDE, Q4_RANK, z, 1, v, CUDA_R_16F, most);
+        gemm(wide16, CUDA_R_16F, BULK_LOW, Q4_WIDE, n, 1, low, CUDA_R_32F, most), gemm(wide16, CUDA_R_16F, Q4_WIDE, Q4_RANK, z, 1, v, CUDA_R_32F, most);
         for (int rows : {640, (int)F_ROWS, 64}) gemm(wide32, CUDA_R_32F, rows, 2048, x, 1, raw, CUDA_R_32F, most);
     }
 
     /* y [k][rows] = x [k][cols] times the transpose of w [rows][cols], all row by row */
-    void gemm(const void *w, cudaDataType type, int rows, int cols, const void *x, float alpha, void *y, cudaDataType to, int k, int step = 0) {
-        const float zero = 0;
-        BULK_CHECK(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, k, cols, &alpha, w, type, cols, x, type, cols, &zero, y, to, step ? step : rows,
+    void gemm(const void *w, cudaDataType type, int rows, int cols, const void *x, float alpha, void *y, cudaDataType to, int k, int step = 0, bool add = false) {
+        const float beta = add ? 1.0f : 0.0f;
+        BULK_CHECK(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, k, cols, &alpha, w, type, cols, x, type, cols, &beta, y, to, step ? step : rows,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
     }
+    /* The same with an input `up` times as large, in two parts if `rest` is not null. BF16 weights are exact in binary16. */
+    void gemm2(const uint16_t *w, int rows, int cols, const uint16_t *x, const uint16_t *rest, float up, float *y, int k) {
+        gemm(w, CUDA_R_16F, rows, cols, x, 1.0f / up, y, CUDA_R_32F, k);
+        if (rest) gemm(w, CUDA_R_16F, rows, cols, rest, 1.0f / (up * BULK_REST), y, CUDA_R_32F, k, 0, true);
+    }
+    void narrow(const float *in, uint16_t *out, uint16_t *rest, size_t count) { bulk_narrow_kernel<<<(int)((count + 4095) / 4096), 256, 0, s>>>(in, out, rest, count); }
     void to_half(const uint16_t *m, size_t count, uint16_t *to) { bulk_convert_kernel<true><<<(int)((count + 4095) / 4096), 256, 0, s>>>(m, to, count); }
     void to_float(const uint16_t *m, size_t count, float *to) { bulk_convert_kernel<false><<<(int)((count + 4095) / 4096), 256, 0, s>>>(m, to, count); }
 
@@ -917,8 +961,9 @@ struct bulk_prefill {
     void dense(const panel3<2> *p, int rows, int cols, int k, float *y) {
         const int groups = cols / NABI_COLS, outs = rows / NABI_ROWS;
         if (tensor) {
-            bulk_expand_kernel<<<groups * outs, 128, 0, s>>>(p, groups, outs, wide16);
-            gemm(wide16, CUDA_R_16F, rows, cols, half, 1.0f / BULK_UP, y, CUDA_R_32F, k);
+            bulk_expand_kernel<<<groups * outs, 128, 0, s>>>(p, groups, outs, wide16, wide_rest);
+            gemm2(wide16, rows, cols, half, half_rest, BULK_UP, y, k);
+            if (wide_rest) gemm(wide_rest, CUDA_R_16F, rows, cols, half, 1.0f / ((float)BULK_UP * BULK_REST), y, CUDA_R_32F, k, 0, true);
             return;
         }
         job j = {};
@@ -929,13 +974,13 @@ struct bulk_prefill {
 
     /* Adds what the streams are owed; x and its codes or binary16 values for the next block. */
     template <class MIXER> void flow(const MIXER &m, float *streams, int k, const float *debt, int owed, bool want_codes, bool want_half) {
-        bulk_norm_kernel<<<k * Q4_STREAMS, 128, 0, s>>>(bulk_norm_args{streams, debt, w, m.norm, n, owed});
+        bulk_norm_kernel<<<k * Q4_STREAMS, 128, 0, s>>>(bulk_norm_args{streams, debt, w, m.norm, n, n_rest, owed});
         to_half(m.down, (size_t)Q4_RANK * Q4_WIDE, wide16), to_half(m.inject, (size_t)Q4_STREAMS * Q4_WIDE, wide16 + (size_t)Q4_RANK * Q4_WIDE);
-        gemm(wide16, CUDA_R_16F, BULK_LOW, Q4_WIDE, n, 1, low, CUDA_R_32F, k);
-        bulk_low_kernel<<<k, 128, 0, s>>>(low, z, w);
+        gemm2(wide16, BULK_LOW, Q4_WIDE, n, n_rest, 1, low, k);
+        bulk_low_kernel<<<k, 128, 0, s>>>(low, z, z_rest, w);
         to_half(m.up, (size_t)Q4_RANK * Q4_WIDE, wide16);
-        gemm(wide16, CUDA_R_16F, Q4_WIDE, Q4_RANK, z, 1, v, CUDA_R_16F, k);
-        bulk_mix_kernel<<<k * 4, 128, 0, s>>>(bulk_mix_args{v, n, x, want_codes ? codes : nullptr, want_half ? half : nullptr});
+        gemm2(wide16, Q4_WIDE, Q4_RANK, z, z_rest, 1, v, k);
+        bulk_mix_kernel<<<k * 4, 128, 0, s>>>(bulk_mix_args{v, n, n_rest, x, want_codes ? codes : nullptr, want_half ? half : nullptr, want_half ? half_rest : nullptr});
     }
 
     /* DeltaNet: x and its codes -> o. `from`: where the history starts. */
@@ -950,7 +995,7 @@ struct bulk_prefill {
         bulk_gdn_step_kernel<<<Q4_VALUE_HEADS * 4, 128, 0, s>>>(a);
         q4_gdn_args b = {};
         b.y = g, b.z = gate, b.weight = l.norm, b.k = k, b.eps = 1e-6f;
-        bulk_gdn_out_kernel<<<k * 8, 128, 0, s>>>(b, tensor ? nullptr : codes, tensor ? half : nullptr);
+        bulk_gdn_out_kernel<<<k * 8, 128, 0, s>>>(b, tensor ? nullptr : codes, tensor ? half : nullptr, tensor ? half_rest : nullptr);
         dense(l.out, 2048, 4096, k, o);
     }
 
@@ -973,6 +1018,10 @@ struct bulk_prefill {
     }
     /* Sparse attention of tokens p .. p + k - 1: x and its codes -> o. */
     template <class LAYER> void sparse(const LAYER &l, int k, int p, const float *rope) {
+        if (l.cache.kv.quant == NABI_CUDA_KV_Q8) sparse<NABI_CUDA_KV_Q8>(l, k, p, rope);
+        else sparse<NABI_CUDA_KV_Q4>(l, k, p, rope);
+    }
+    template <int QUANT, class LAYER> void sparse(const LAYER &l, int k, int p, const float *rope) {
         to_float(l.index, 640 * 2048, wide32);
         gemm(wide32, CUDA_R_32F, 640, 2048, x, 1, small, CUDA_R_32F, k);
         float *rk = raw + (size_t)most * 8192, *rv = rk + (size_t)most * 512;
@@ -981,7 +1030,7 @@ struct bulk_prefill {
         for (int from = 0, now; from < k; from += now) {
             const int at = p + from;
             now = at < Q4_CALIB ? std::min(k - from, Q4_CALIB - at) : k - from;
-            if (at == Q4_CALIB) q4_pro_fit_kernel<<<A_KV, 32, 0, s>>>(l.cache, rope);
+            if (at == Q4_CALIB) q4_pro_fit_kernel<QUANT><<<A_KV, 32, 0, s>>>(l.cache, rope);
             const float *qk = small + (size_t)from * Q4_INDEX_WIDE;
             const q4_index_args ix = {qk, nullptr, l.tail, nullptr, l.nik, rope, nullptr, nullptr, nullptr, at, now, 0, 1e-6f};
             const bulk_put_args put = {
@@ -989,11 +1038,11 @@ struct bulk_prefill {
                 {rk + (size_t)from * 512, l.nk, nullptr, rope, now, 2, 256, 1, 512, 256, 512, at, 1e-6f},
                 {qk, l.niq, iq + (size_t)from * 512, rope, now, 4, 128, 1, 640, 128, 512, at, 1e-6f},
                 ix, rv + (size_t)from * 512, l.cache};
-            bulk_put_kernel<<<now * 22 + (at + now) / Q4_GROUP - at / Q4_GROUP, 128, 0, s>>>(put);
+            bulk_put_kernel<QUANT><<<now * 22 + (at + now) / Q4_GROUP - at / Q4_GROUP, 128, 0, s>>>(put);
             const int last = std::min<int>(now, Q4_RING / 2);
             bulk_ring_kernel<<<last, 128, 0, s>>>(ix, now - last);
             if ((at + now) / Q4_GROUP > Q4_BUDGET) select(l.cache, rope, at, from, now);
-            bulk_attend_kernel<<<now * A_KV, 256, 0, s>>>(bulk_attend_args{raw, g, l.cache.mean, rope, pick, l.cache.kv, tensor ? nullptr : codes, tensor ? half : nullptr, p, from});
+            bulk_attend_kernel<QUANT><<<now * A_KV, 256, 0, s>>>(bulk_attend_args{raw, g, l.cache.mean, rope, pick, l.cache.kv, tensor ? nullptr : codes, tensor ? half : nullptr, tensor ? half_rest : nullptr, p, from});
         }
         dense(l.out, 2048, 4096, k, o);
     }
@@ -1003,12 +1052,12 @@ struct bulk_prefill {
     void gram(const gram_weights &m, int k, int from) {
         float *key = moe.out, *other = key + (size_t)k * Q4_WIDE; /* idle here, and large enough */
         auto norm = [&](const float *in, const float *weight, float *y) { q4_norm({in, weight, y, nullptr, k, 4, 2048, 4, Q4_WIDE, 2048, Q4_WIDE, 0, 1e-6f}, s); };
-        bulk_narrow_kernel<<<(k + 1) / 2, 256, 0, s>>>(x, half, (size_t)k * 2048);
+        narrow(x, half, half_rest, (size_t)k * 2048);
         to_half(m.key, (size_t)Q4_WIDE * 2048, wide16);
-        gemm(wide16, CUDA_R_16F, Q4_WIDE, 2048, half, 1.0f / BULK_UP, other, CUDA_R_32F, k);
+        gemm2(wide16, Q4_WIDE, 2048, half, half_rest, BULK_UP, other, k);
         norm(other, m.nk, key), norm(X, m.nq, other);
         to_half(m.value, 2048 * 2048, wide16);
-        gemm(wide16, CUDA_R_16F, 2048, 2048, half, 1.0f / BULK_UP, o, CUDA_R_32F, k);
+        gemm2(wide16, 2048, 2048, half, half_rest, BULK_UP, o, k);
         q4_ple_gate({key, other, o, big, k}, s);
         norm(big, m.nc, other);
         bulk_ple_conv_kernel<<<k * (Q4_WIDE / 256), 256, 0, s>>>(bulk_conv_args{other, m.past, m.conv, big, X, k, from, (int)Q4_WIDE, 3});
