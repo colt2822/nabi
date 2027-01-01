@@ -1,6 +1,9 @@
 build/
 dist/
 models/
+/bakeoff-data/
+/bakeoff.json
+/bakeoff.md
 __pycache__/
 *.nabi
 *.ngram

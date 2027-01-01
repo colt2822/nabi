@@ -270,7 +270,7 @@ def find_cublas():
 class Engine:
     """build/nabi_qwen4_cuda as a child process. It answers every line with a line of JSON; its messages go to our stderr."""
 
-    def __init__(self, nabi, ngram=None, program=ENGINE, kv="pro-q4", max_seq=None, prewarm=True, env=None, drafts=True):
+    def __init__(self, nabi, ngram=None, program=ENGINE, kv="pro-q4", max_seq=None, prewarm=True, env=None, drafts=True, warm=None):
         if not Path(program).is_file():
             raise EngineError(f"{program} is not built; see docs/QWEN4_NABI_V5.md")
         ngram = Path(ngram or sidecar(nabi))
@@ -286,7 +286,12 @@ class Engine:
         self.env.setdefault("CUDA_VISIBLE_DEVICES", "0")
         if "NABI_CUBLAS" not in self.env and (cublas := find_cublas()):
             self.env["NABI_CUBLAS"] = cublas
+        # Pin the verified inode for restarts even if the name is replaced or removed.
+        self.warm_fd, self.prefix = None, []
         try:
+            if warm:
+                stream, self.prefix_size = warm
+                self.warm_fd = os.dup(stream.fileno())
             self.start()
         except BaseException:
             self.close()
@@ -294,8 +299,21 @@ class Engine:
 
     def start(self):
         self.stop()
-        self.p = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=self.env)
-        self.info = self.read()
+        fds = () if self.warm_fd is None else (self.warm_fd,)
+        self.p = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=self.env, pass_fds=fds)
+        try:
+            self.info = self.read()
+            if fds:
+                loaded = self("warm-load", self.prompt, f"/proc/self/fd/{self.warm_fd}")
+                if loaded.get("cached") != self.prefix_size or os.path.getsize(self.prompt) != self.prefix_size * 4:
+                    raise EngineError("the restored prefix does not match the warm snapshot")
+                ids = array("I")
+                with open(self.prompt, "rb") as f:
+                    ids.fromfile(f, self.prefix_size)
+                self.prefix = ids.tolist()
+        except BaseException:
+            self.stop()
+            raise
 
     def alive(self):
         return self.p is not None and self.p.poll() is None
@@ -326,6 +344,13 @@ class Engine:
     def open(self, ids, cuts=(), logits=None):
         self.write(ids)
         return self.answer(self("open", self.prompt, self.row if logits is not None else "-", *cuts), logits)
+
+    def save_warm(self, ids, path):
+        if "\n" in str(path) or "\r" in str(path):
+            raise EngineError("a warm snapshot path cannot contain a newline")
+        self.open(ids)
+        if self("warm-save", path).get("cached") != len(ids):
+            raise EngineError("the engine did not save the complete warm prefix")
 
     def next(self, token, logits=None):
         return self.answer(self("next", token, self.row if logits is not None else "-"), logits)
@@ -384,4 +409,7 @@ class Engine:
 
     def close(self):
         self.stop()
+        if self.warm_fd is not None:
+            os.close(self.warm_fd)
+            self.warm_fd = None
         self.work.cleanup()

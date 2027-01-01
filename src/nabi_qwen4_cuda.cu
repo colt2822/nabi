@@ -29,6 +29,8 @@
  *     keep KEEP                     the last answer ends after KEEP tokens; for the end of a reply
  *                                   EDIT: a file with what to do to the logits first: uint32 n, kind and m, then n pairs of uint32 id and
  *                                   FP32 to add, then m ids: with kind 1 the only ones allowed, with kind 2 those that are not
+ *     warm-save FILE                persist the current PRO-KV prefix and recurrent state
+ *     warm-load IDS FILE            restore a prefix and write its token IDs to IDS
  *     forget                        the next `open` reads its whole prompt. So do the commands below
  *     cold                          a 2.25-bit expert of every layer: nabi_225bit_cuda.cuh against the kernel of the engine
  *
@@ -51,6 +53,7 @@
 #include "nabi_block.h"
 #include "nabi_qwen4_sample.cuh"
 #include "nabi_qwen4_session.h"
+#include "nabi_qwen4_warm.h"
 #if !defined(NABI_QWEN4_SM61)
 #include "nabi_qwen4_prefill.cuh"
 #include "nabi_cublas_load.h"
@@ -1539,6 +1542,21 @@ struct engine {
      * keeps is copied to the host: the DeltaNet states, the history of the convolutions and the ring of index keys, 64 MB. And for
      * the draft layer, which is a token behind, the streams of the last token. */
     struct saved { int pos, dpos; int32_t before[2]; bool drafts; std::vector<uint8_t> bytes; };
+    /* The caches of the first n positions, and of the first `behind` ones of the draft layer. For nabi_qwen4_warm.h. */
+    template <class F> void each_cache(int n, int behind, F f) {
+        for (int i = 0; i < 41; i++) if (const int have = i < 40 ? n : behind; L[i].full && have) {
+            const auto &c = L[i].cache;
+            f(c.mean, Q4_KV_WIDTH * sizeof(float));
+            f(c.calib, Q4_CALIB * Q4_KV_WIDTH * sizeof(__half));
+            f(c.kv.data, q4_pro_bytes(have, quant));
+            f(c.pool, q4_pool_bytes(have));
+        }
+    }
+    size_t saved_bytes() {
+        size_t size = Q4_WIDE * sizeof(float);
+        each_state(0, [&](const float *, size_t n) { size += n; });
+        return size;
+    }
     template <class F> void each_state(int past, F f) {
         for (int i = 0; i < 41; i++) {
             const layer &l = L[i];
@@ -1550,9 +1568,8 @@ struct engine {
     void save(saved &to) {
         REQUIRE(!next_kept.late && owed == Q4_OWE_NOTHING, "a state with undecided tokens");
         REQUIRE(unseen.size() <= 1, "a state with tokens the draft layer has not read");
-        size_t size = Q4_WIDE * sizeof(float), at = size;
-        each_state(next_kept.past, [&](const float *, size_t n) { size += n; });
-        to.bytes.resize(size), to.pos = pos, to.dpos = dpos, to.drafts = !unseen.empty(), to.before[0] = before[0], to.before[1] = before[1];
+        size_t at = Q4_WIDE * sizeof(float);
+        to.bytes.resize(saved_bytes()), to.pos = pos, to.dpos = dpos, to.drafts = !unseen.empty(), to.before[0] = before[0], to.before[1] = before[1];
         wait();
         if (to.drafts) CHECK(cudaMemcpy(to.bytes.data(), X + (size_t)unseen_from * Q4_WIDE, at, cudaMemcpyDeviceToHost));
         each_state(next_kept.past, [&](const float *p, size_t n) { CHECK(cudaMemcpy(to.bytes.data() + at, p, n, cudaMemcpyDeviceToHost)), at += n; });
@@ -2028,6 +2045,24 @@ int main(int argc, char **argv) {
             REQUIRE(in >> file, "match FILE");
             keep_said(0);
             printf("{\"cached\": %zu}\n", session.match(read_ids(file)).from);
+        } else if (what == "warm-save" || what == "warm-load") {
+            const bool reading = what == "warm-load";
+            keep_said(0);
+            if (reading) REQUIRE(in >> out, "warm-load IDS FILE");
+            REQUIRE(std::getline(in >> std::ws, file) && !file.empty(), "expected a snapshot path");
+            FILE *fp = fopen(file.c_str(), reading ? "rb" : "wbx");
+            REQUIRE(fp, "cannot open the warm snapshot");
+            bool ok = qwen4_warm(fp, reading, E, session, [=](void *dst, const void *src, size_t n) {
+                CHECK(cudaMemcpy(dst, src, n, reading ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost));
+            });
+            REQUIRE(fclose(fp) == 0 && ok, "invalid or incomplete warm snapshot");
+            if (reading) {
+                S.ids.clear(), S.said.clear(); /* answers to what was there before */
+                fp = fopen(out.c_str(), "wb");
+                REQUIRE(fp && fwrite(session.fed.data(), sizeof(int32_t), session.fed.size(), fp) == session.fed.size()
+                        && fclose(fp) == 0, "cannot write the restored prefix IDs");
+            }
+            printf("{\"cached\": %zu}\n", session.fed.size());
         } else if (what == "open") {
             REQUIRE(in >> file >> out, "open FILE LOGITS [CUT ..]");
             keep_said(0);

@@ -21,7 +21,7 @@ while (($#)); do
         --version) version=${2:?missing version}; shift 2 ;;
         --out-dir) out=${2:?missing output directory}; shift 2 ;;
         --cuda-lib) cuda_lib=$(realpath -e -- "${2:?missing CUDA library}"); shift 2 ;;
-        --qwen4-engine)
+        --qwen4-engine|--qwen4-bin) # the second is the older name
             qwen4=${2:?missing Qwen4 engine}
             [[ $qwen4 == build ]] || qwen4=$(realpath -e -- "$qwen4")
             shift 2 ;;
@@ -88,9 +88,10 @@ install -m 755 bin/nabi "$stage/bin/"
 install -m 755 scripts/install.sh "$stage/"
 install -m 644 LICENSE README.md "$stage/"
 install -m 644 assets/nabi_wordmark{,_light}.svg "$stage/assets/"
-install -m 644 docs/NABI_V{3,4}_SPEC.md docs/QWEN4_NABI_V5.md "$stage/docs/"
-install -m 644 tools/nabi_{arch,batch_scheduler,format,grammar,inspect,pull,qwen4,run,serve,ux,webui}.py "$stage/tools/"
-install -m 755 tools/nabi_bench_compare.py "$stage/tools/"
+install -m 644 docs/NABI_V{3,4}_SPEC.md docs/QWEN4_NABI_V5.md docs/{CLIENTS,BAKEOFF,RUNPOD_TEMPLATE}.md "$stage/docs/"
+install -m 644 tools/nabi_{arch,batch_scheduler,format,grammar,inspect,pull,qwen4,run,serve,setup,ux,warm,webui}.py "$stage/tools/"
+install -m 644 tools/nabi_bakeoff_{data,engines}.py tools/nabi_bakeoff_models.json tools/nabi_humaneval.py "$stage/tools/"
+install -m 755 tools/{nabi_bakeoff,nabi_bench_compare,qwen4_run}.py "$stage/tools/"
 install -m 644 deploy/{README.md,nabi-server@.service,8081.env.example,8082.env.example} "$stage/deploy/"
 install -m 755 scripts/install.sh "$work/artifacts/"
 ln -s "$(command -v python3)" "$work/check-bin/python3"

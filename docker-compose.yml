@@ -1,55 +1,28 @@
-# mkdir -p "${NABI_HOME:-$HOME/.nabi}"             create the bind mount as your user
-# export NABI_API_KEY=$(openssl rand -hex 16)       clients send it as the bearer token
-# docker compose build nabi
-# docker compose run --rm nabi pull qwen3-14b
-# docker compose up nabi                            CPU
-# docker compose up nabi-gpu                        NVIDIA GPU, needs the NVIDIA Container Toolkit
-#
-# NABI_MODEL chooses another model. If your user id is not 1000: export NABI_UID=$(id -u) NABI_GID=$(id -g)
-
-x-nabi: &nabi
-  user: "${NABI_UID:-1000}:${NABI_GID:-1000}"
-  init: true
-  security_opt:
-    - no-new-privileges:true
-  environment:
-    NABI_API_KEY: "${NABI_API_KEY:?set NABI_API_KEY first}"
-  volumes:
-    - type: bind
-      source: "${NABI_HOME:-${HOME}/.nabi}"
-      target: /data/.nabi
-      bind:
-        create_host_path: false
-  ports:
-    - "127.0.0.1:8080:8080" # this machine only; "8080:8080" opens it to the network
-  command: ["serve", "${NABI_MODEL:-qwen3-14b}", "--host", "0.0.0.0", "--port", "8080"]
-  healthcheck:
-    test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=4)"]
-    interval: 30s
-    timeout: 5s
-    start_period: 5m
-
+# Set NABI_API_KEY and NABI_GPU_ID (one explicitly allocated GPU UUID) first.
+# docker compose up -d    # downloads and verifies the model on first use
 services:
   nabi:
-    <<: *nabi
-    profiles: ["cpu"]
-    image: nabi:cpu
-    build:
-      context: .
-      target: cpu
-
-  nabi-gpu:
-    <<: *nabi
-    profiles: ["gpu"]
-    image: nabi:cuda
-    command: ["serve", "${NABI_MODEL:-qwen3-14b}", "--backend", "cuda", "--host", "0.0.0.0", "--port", "8080"]
-    build:
-      context: .
-      target: cuda
+    image: ghcr.io/colt2822/nabi:${NABI_TAG:-latest}
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NABI_API_KEY: "${NABI_API_KEY:?set a private NABI_API_KEY}"
+      NABI_MODEL: "${NABI_MODEL:-qwen4-35b:2.9bit}"
+      NABI_CTX: "${NABI_CTX-524288}"
+      NABI_KV: "${NABI_KV-pro-q4}"
+      NABI_WARM: "${NABI_WARM:-}"
+    volumes:
+      - nabi-cache:/data
+    ports:
+      - "127.0.0.1:8080:8080"
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              device_ids: ["${NABI_GPU_ID:?set NABI_GPU_ID to one allocated GPU UUID}"]
               capabilities: [gpu]
+
+volumes:
+  nabi-cache:

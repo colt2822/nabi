@@ -96,6 +96,19 @@ for line in sys.stdin:
     if what == "forget":
         fed, marks, ids, said = [], [], [], []
         say(cached=0)
+    elif what == "warm-save":
+        keep(len(said))
+        with open(" ".join(a), "xb") as f:
+            f.write(struct.pack("<%%dI" %% len(fed), *fed))
+        say(cached=len(fed))
+    elif what == "warm-load":
+        with open(a[1], "rb") as f:
+            raw = f.read()
+        with open(a[0], "wb") as f:
+            f.write(raw)
+        fed, ids, said = list(struct.unpack("<%%dI" %% (len(raw) // 4), raw)), [], []
+        marks = [len(fed)]
+        say(cached=len(fed))
     elif what == "sampler":
         t, k, p, seed = float(a[0]), int(a[1]), float(a[2]), int(a[3])
         say(temperature=t)
@@ -217,6 +230,10 @@ class Served(http.Http):
         self.assertEqual(self.chat(*history, tools=[WEATHER])[0]["message"]["content"], "Just this.")
         history[1]["tool_calls"][0]["function"]["arguments"] = "[1]"
         self.assertIn("must be a JSON object", self.chat(*history, status=400))
+
+    def test_setup_tool_probe(self):
+        url = "http://127.0.0.1:%d/v1" % self.server.server_port
+        ux.nabi_setup.probe(url, None, "qwen4-35b:2.9bit", tools=True)
 
     def test_streamed_tool_call(self):
         _, text = self.call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "two"}], "tools": [WEATHER], "stream": True})

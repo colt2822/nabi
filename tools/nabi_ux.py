@@ -5,6 +5,8 @@
     nabi pull qwen3-14b              download and verify a model; Qwen4 has tags: qwen4-35b:2.9bit (default), :2.25bit
     nabi run qwen3-14b               chat; add a prompt for one answer
     nabi serve qwen3-14b             Web UI, OpenAI and Ollama APIs
+    nabi warm . --name project       save a Qwen4 prefix for run or serve --warm project
+    nabi setup cline --check         settings for Cursor, Cline, Aider or OpenClaw
     nabi bench qwen3-14b             speed, power and file check
     nabi list, nabi rm qwen3-14b     downloaded models
 
@@ -32,6 +34,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nabi_qwen4 as q4  # noqa: E402
+import nabi_setup  # noqa: E402
+import nabi_warm  # noqa: E402
 from nabi_pull import (INCOMPLETE, MODELS, QWEN4_29_FILES, QWEN4_FILES, UxError, canonical, cmd_list, cmd_pull, cmd_rm,  # noqa: E402,F401
                        folder_name, installed, model_path, models_dir, nabi_file, resolve_model, say, two_lines)
 
@@ -342,7 +346,7 @@ def qwen4_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv=None
         raise UxError(f"{name} needs an NVIDIA GPU.", "Use qwen3-14b on the CPU, or see `nabi doctor`.")
     if not QWEN4_BIN.exists():
         raise UxError("The Qwen4 engine build/nabi_qwen4_cuda is not built.",
-                      "The -cpu archive does not have it. Install the -cuda archive, which needs no compiler." if (ROOT / "RELEASE").is_file() else
+                      "The -cpu archive does not have it. Install the -cuda archive, which needs no compiler, or use the Docker image." if (ROOT / "RELEASE").is_file() else
                       f"Install a CUDA toolkit, then: cd {shlex.quote(str(ROOT))} && {qwen4_build_command(gpu['compute_cap'])}")
     # A file of another name is judged as the biggest published one.
     m = MODELS.get(name) if MODELS.get(name, {}).get("device_gb") else MODELS["qwen4-35b:2.9bit"]
@@ -361,7 +365,8 @@ def qwen4_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv=None
 def tune_args(tune):
     """The settings as options of nabi_run.py and nabi_serve.py."""
     if "kv" in tune:
-        return ["--backend", "cuda", "--kv", tune["kv"], "--ctx", str(tune["ctx"])] + ["--drafts", "off"] * (not tune["drafts"])
+        warm = ["--warm", tune["warm"]] if tune.get("warm") else []
+        return ["--backend", "cuda", "--kv", tune["kv"], "--ctx", str(tune["ctx"]), *warm] + ["--drafts", "off"] * (not tune["drafts"])
     out = ["--backend", tune["backend"], "--kv-quant", tune["kv_quant"]]
     if tune.get("pro_kv"):
         out.append("--pro-kv")
@@ -382,7 +387,7 @@ def child_env(tune=None, api_key=None):
 def build_serve_args(path=None, tune=None, name=None, host="127.0.0.1", port=8080, mock=False, no_think=False, extra=()):
     """Arguments of tools/nabi_serve.py."""
     for option in extra:
-        if option.partition("=")[0] in ("--host", "--port", "--api-key", "--nabi", "--mock"):
+        if option.partition("=")[0] in ("--host", "--port", "--api-key", "--nabi", "--mock", "--warm"):
             raise UxError(f"{option.partition('=')[0]} is managed by the launcher.", "Set server options before -- in `nabi serve`.")
     args = ["--mock"] if mock else ["--nabi", str(path), *tune_args(tune)]
     if any(x.split("=")[0] in ("--hot-tokens", "--draft-model") for x in extra) and "--spec" in args:
@@ -396,6 +401,12 @@ def prepare(a):
     """(name, path, tune) for the options of run and serve."""
     if a.mock:
         return "nabi-mock", None, None
+    if a.warm is not None:
+        info = nabi_warm.metadata(a.warm)
+        a.model = a.model or info["model"]
+        a.kv = a.kv or info["kv"]
+        if a.kv != info["kv"]:
+            raise UxError(f"{a.warm} uses {info['kv']}.", "Omit --kv or use the same format.")
     if not a.model:
         raise UxError("No model given.", f"nabi {a.command} qwen3-14b, or nabi {a.command} --mock to try it without a model.")
     name, path = resolve_model(a.model)
@@ -403,9 +414,13 @@ def prepare(a):
         if a.kv_quant or a.pro_kv:
             raise UxError("--kv-quant and --pro-kv are not for Qwen4.", "Use --kv pro-q4, pro-q8 or fp32.")
         tune = qwen4_tune(name, path, backend=a.backend, vram_target_gb=a.vram_target_gb, kv=a.kv, ctx=a.ctx, drafts=not a.no_spec)
+        if a.warm:
+            tune["warm"] = a.warm
         for note in tune["notes"]:
             say(f"note: {note}")
         return name, path, tune
+    if a.warm:
+        raise UxError("--warm requires a Qwen4 v5 model.", "Use the model that created this snapshot.")
     if a.kv == "fp32":
         raise UxError("--kv fp32 is only for Qwen4.", "Use --kv-quant fp16 for the most precise KV cache of this model.")
     if a.kv:
@@ -417,6 +432,20 @@ def prepare(a):
     for note in tune["notes"]:
         say(f"note: {note}")
     return name, path, tune
+
+
+def cmd_warm(a):
+    if a.list:
+        return nabi_warm.list_snapshots()
+    if a.rm is not None:
+        return nabi_warm.remove(a.rm)
+    nabi_warm.snapshot_dir(a.name)
+    name, path = resolve_model(a.model)
+    if not q4.is_v5(path):
+        raise UxError("Repository snapshots need a Qwen4 v5 model.", "Use --model qwen4-35b.")
+    tune = qwen4_tune(name, path, kv=a.kv, ctx=a.ctx)
+    selector = name if path.parent.parent == models_dir() else str(path)
+    return nabi_warm.create(a.path, a.name, selector, path, tune["kv"], tune["ctx"], QWEN4_BIN, child_env(tune))
 
 
 # ---- the server as a child process ------------------------------------------------------------------------
@@ -841,11 +870,22 @@ def parse_args(argv):
     command("list", cmd_list, "downloaded and available models")
     p = command("rm", cmd_rm, "delete a downloaded model")
     p.add_argument("alias", metavar="MODEL")
+    nabi_setup.add_options(command("setup", nabi_setup.cmd_setup, "print client settings for a NaBi server"))
+    warm = command("warm", cmd_warm, "save or manage persistent Qwen4 repository prefixes")
+    warm.add_argument("path", nargs="?", metavar="PATH", help="directory of UTF-8 source files, respecting .gitignore")
+    action = warm.add_mutually_exclusive_group(required=True)
+    action.add_argument("--name", metavar="NAME", help="create or replace this snapshot")
+    action.add_argument("--list", action="store_true", help="list saved snapshots")
+    action.add_argument("--rm", metavar="NAME", help="remove a snapshot")
+    warm.add_argument("--model", help="name, .nabi file or folder (default qwen4-35b)")
+    warm.add_argument("--ctx", type=positive, help="context positions (default: what fits)")
+    warm.add_argument("--kv", choices=nabi_warm.FORMATS, help="default pro-q4")
 
     run = command("run", cmd_run, "chat with a model, or answer one prompt")
     serve = command("serve", cmd_serve, "serve a model over HTTP")
     for p in (run, serve):
         p.add_argument("model", nargs="?", metavar="MODEL", help="name, .nabi file or folder")
+        p.add_argument("--warm", metavar="NAME", help="restore a named repository prefix (defaults to its model and KV format)")
     run.add_argument("prompt", nargs="?", metavar="PROMPT", help="one question; default: a chat, or the text piped in")
     run.add_argument("--max-tokens", type=positive, default=1024, help="per reply (default %(default)s)")
     serve.add_argument("--host", default="127.0.0.1", help="default %(default)s; network access needs an API key")
@@ -874,6 +914,17 @@ def parse_args(argv):
         a.command = "run"
     else:
         a = ap.parse_args(argv)
+    if a.command == "warm":
+        if a.name is not None:
+            if not a.path:
+                warm.error("--name requires PATH")
+            if a.ctx is not None and not 64 <= a.ctx <= q4.POSITIONS:
+                warm.error(f"--ctx must be from 64 to {q4.POSITIONS}")
+            a.model = a.model or "qwen4-35b"
+        elif a.path or a.model or a.kv or a.ctx:
+            warm.error("PATH, --model, --kv and --ctx apply only to --name")
+    if a.command in ("run", "serve") and a.warm is not None and (a.mock or a.backend == "cpu" or a.kv == "fp32"):
+        ap.error("--warm needs a Qwen4 CUDA model with pro-q4 or pro-q8")
     if a.command in ("run", "serve") and a.vram_target_gb is not None and not 0 <= a.vram_target_gb < 1e9:
         ap.error("--vram-target-gb is out of range")
     if a.command in ("run", "serve") and a.kv and (a.mock or a.kv_quant or a.pro_kv):

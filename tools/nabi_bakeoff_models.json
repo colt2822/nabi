@@ -1,0 +1,63 @@
+[
+  {
+    "id": "NaBi 2.9-bit",
+    "engine": "nabi",
+    "repo": "colt2822/Qwen4-35B-A3B-NABI-2.9bit",
+    "revision": "53bccd985864bfc5bd8e02d25f70e9e66b984209",
+    "directory": "nabi",
+    "kv": "pro-q4",
+    "weights": "qwen4_35b_a3b_65_35.nabi",
+    "ngram": "qwen4_35b_a3b_25_75.ngram_q4",
+    "sha256": {
+      "qwen4_35b_a3b_65_35.nabi": "ddba08fbf246eec58d4dc37988afe92eb98d6ba3877d0a041ee33ebb6e6eee0b",
+      "qwen4_35b_a3b_25_75.ngram_q4": "f8b4b4f8b548316576006582dfb7696f9933d46a2984f8eb254989a730acf19c",
+      "tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+    }
+  },
+  {
+    "id": "llama.cpp UD-IQ2_XXS",
+    "engine": "llama.cpp",
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
+    "directory": "gguf",
+    "kv": "q8_0",
+    "weights": "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+    "sha256": {
+      "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": "ec9685f94d5e0340e5a13c1064d6aaaf0b595fc7720ac4c2bc808fc5a5d5fa80",
+      "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    }
+  },
+  {
+    "id": "llama.cpp UD-Q4_K_M",
+    "engine": "llama.cpp",
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
+    "directory": "gguf",
+    "kv": "q8_0",
+    "weights": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "sha256": {
+      "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
+      "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    }
+  },
+  {
+    "id": "ExLlamaV3 EXL3 3.0 bpw",
+    "engine": "exl3",
+    "repo": "Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw",
+    "revision": "f7c5839de6577fb6723eac00c14ced5256812128",
+    "directory": "exl3",
+    "kv": "4",
+    "sha256": {
+      "config.json": "66da83d772b81e52fae9388f3d05c26150500429f497b68f605e891c3c9b1c9a",
+      "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+      "tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+      "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+      "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+      "quantization_config.json": "7b363d3514e1043434b6dd9ee7769f2a337aae3779e8ba8345a2707f1223e50d",
+      "model.safetensors.index.json": "973aa5aa8f318bd5dadb75a262eea0349c5c8ebccfbf734d451c3f5857a9d545",
+      "model-00001-of-00002.safetensors": "a3d7ee84bbeba3b61eecc43537169de41a02caf55c4f2fd0c46cf650829f8931",
+      "model-00002-of-00002.safetensors": "831641d53417beb5bf4ca3e3db130a86a6de4934f9260a573381de637713a223",
+      "ngram_embedding.safetensors": "5d22d2e0b3000ca2e34f549eae0272a694dceb6b70fe0e222cb0d6c5e668d1e3"
+    }
+  }
+]

@@ -42,7 +42,7 @@ QWEN4_ARCH  ?= 86
 QWEN4_FLAGS ?= $(if $(filter 61,$(QWEN4_ARCH)),-DNABI_QWEN4_SM61)
 # Prompts in chunks use cuBLAS and tensor cores; the sm_61 build has neither. cuBLAS is loaded when the program starts, not linked.
 QWEN4_SRC   = src/nabi_qwen4_cuda.cu $(if $(findstring NABI_QWEN4_SM61,$(QWEN4_FLAGS)),,src/nabi_cublas_load.cpp)
-QWEN4_HEADERS := src/nabi_qwen4_session.h src/nabi_qwen4_prefill.cuh src/nabi_qwen4_prokv.cuh src/nabi_qwen4_ops.cuh src/nabi_qwen4_moe_fast.cuh \
+QWEN4_HEADERS := src/nabi_qwen4_session.h src/nabi_qwen4_warm.h src/nabi_qwen4_prefill.cuh src/nabi_qwen4_prokv.cuh src/nabi_qwen4_ops.cuh src/nabi_qwen4_moe_fast.cuh \
                  src/nabi_qwen4_sample.cuh src/nabi_cublas_load.h src/nabi_225bit_cuda.cuh src/nabi3_cuda_ops.cuh src/nabi_cuda_ops.cuh
 qwen4-cuda: $(BUILD)/nabi_qwen4_cuda
 

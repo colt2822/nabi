@@ -5,36 +5,123 @@
   </picture>
 </p>
 
-NaBi runs quantized language models on a single machine. [v0.4.1](https://github.com/colt2822/nabi/releases/tag/v0.4.1)
-includes the Qwen3 CPU and CUDA engines, a local chat page and a standalone CUDA runner for
-[Qwen4-35B-A3B](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit).
+# Qwen4-35B-A3B at 512K on one 24 GB GPU
 
-## Qwen4-35B-A3B: fast prefill and a 2.9-bit model
+NaBi runs quantized language models locally. On **one RTX 4090**, the
+[2.9-bit Qwen4-35B-A3B](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit)
+runner read **523,776 tokens in 80.3 seconds** and decoded at **174 tokens/s
+without drafts**. That leaves 512 output tokens in the 524,288-position
+window. On HumanEval the same pack solved **146/164** problems (89.0%).
 
-v0.4.1 reads long prompts in chunks of 1,024 tokens. On one RTX 4090 that is **8,700 tokens/s at 4K and
-6,596 at 512K** with the 2.25-bit model, 6.8 to 8.1 times as fast as v0.4.0. A 512K prompt takes 79 seconds instead
-of 9 minutes. Decode speed is unchanged.
+Use it for a large repository or document that needs to stay in one
+conversation. Keep Ollama for your model library and point your coding
+client at NaBi when you need the longer context. The engine is MIT licensed.
+Public weights are free. [Custom calibration and private deployments](mailto:Colt@elyraon.com.co)
+are available separately.
 
-The new [2.9-bit model](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit) keeps 65% of the routed experts at 3.25 bits instead of 25%.
-It solves **146 of 164 HumanEval problems (89.0%)**. The 2.25-bit model solved 139 (84.8%).
+[Docker](#docker) · [RunPod template](docs/RUNPOD_TEMPLATE.md) · [Warm a repository](#persistent-repository-warmup) ·
+[Run on a 4090](#run-qwen4-on-one-gpu) · [Connect a coding client](docs/CLIENTS.md) ·
+[Reproduce the comparison](docs/BAKEOFF.md) · [Qwen3 on CPU or CUDA](#qwen3-quickstart)
 
-| RTX 4090, 2.9-bit model | 4K | 64K | 256K | 512K |
+## Run Qwen4 on one GPU
+
+**No compiler or CUDA toolkit is needed.** The `-cuda` archive of the
+[v0.5.0 release](https://github.com/colt2822/nabi/releases/tag/v0.5.0) has the Qwen4 engine with
+kernels for RTX 30, 40 and 50. It needs Linux x86-64, an NVIDIA driver, Python 3.10+, glibc 2.35 or newer, libgomp and zlib.
+Only the RTX 4090 was run with this version. There is also a [Docker image](#docker).
+
+```bash
+for f in nabi-v0.5.0-linux-x86_64-cuda.tar.gz nabi-v0.5.0-linux-x86_64-cpu.tar.gz install.sh SHA256SUMS; do
+  curl -fLO https://github.com/colt2822/nabi/releases/download/v0.5.0/$f
+done
+sha256sum -c SHA256SUMS && sh install.sh --cuda
+export PATH="$HOME/.local/bin:$PATH"
+python3 -m pip install -U huggingface_hub nvidia-cublas-cu12   # the download, and cuBLAS for fast prompts
+nabi pull qwen4-35b:2.9bit     # verifies weights, n-gram table and tokenizer
+nabi serve qwen4-35b --ctx 524288 --kv pro-q4 --no-think
+```
+
+Without cuBLAS the engine reads prompts 32 tokens at a time, which is slower.
+To build this checkout instead, install a C++17 compiler, Make, zlib headers and a CUDA toolkit,
+run `make -B qwen4-cuda QWEN4_ARCH=89` (86 for a 3090, 120 for a 5090 with CUDA 12.8+) and use `./bin/nabi`.
+
+Allow about **26 GB on disk** and preferably **32 GB or more of host RAM**.
+The 10.56 GB n-gram table and token embeddings use host memory. Reads from
+disk can stall decoding. A 16 GB GPU cannot hold the 2.9-bit model at 512K.
+Omit `--ctx` to let the launcher choose a window that fits.
+
+Open [the chat page](http://127.0.0.1:8080/) or run one of these from a
+second terminal. The default OpenAI base is `http://127.0.0.1:8080/v1`.
+
+```bash
+./bin/nabi setup cline --check-tools
+./bin/nabi setup aider --check --output nabi.aider.yml
+./bin/nabi setup openclaw --check-tools --output nabi.openclaw.json
+./bin/nabi setup cursor --base-url https://your-gateway.example/v1
+```
+
+[Client setup](docs/CLIENTS.md) covers credentials, timeouts and Cursor's
+hosted requests, which need a reachable HTTPS endpoint. **The Qwen4 server
+handles one request at a time, chooses tokens on the GPU and drafts up to three per pass.**
+Over HTTP on one RTX 4090 it wrote code at **412.8 tokens/s** greedy and **393.7 tokens/s** with the
+default sampling, explanations at 288.8 and 268.4, and a story at 254.8 and 232.5. These are medians of
+three replies at 512K positions. With `--ctx 1048576` the card peaked at **22,066 MiB**.
+[Details](docs/QWEN4_NABI_V5.md#serving). The table below measures the standalone runner.
+
+## Qwen4 speed and coding quality
+
+| RTX 4090, 2.9-bit, PRO-Q4 | 4K | 64K | 256K | 512K |
 |---|---:|---:|---:|---:|
 | Prefill, tokens/s | 8,589 | 8,082 | 7,307 | 6,521 |
-| Decode, no drafts, tokens/s | 191 | 189 | 182 | 174 |
-| Decode, hybrid drafts, tokens/s | 288 | 265 | 264 | 287 |
+| Plain decode, tokens/s | 190.8 | 189.2 | 182.3 | 173.7 |
+| Hybrid decode, tokens/s | 288.1 | 265.4 | 264.1 | 286.8 |
 
-The 4K and 64K figures are medians of three runs, the others single runs, on WikiText with the PRO-Q4 KV cache allocated
-for 512K. Prefill is from the runs without drafts. Hybrid mode reads the prompt about 3 to 5% slower. Draft speed
-depends on the text. Drafts did not change any output token in these runs. The card peaked at 18,797 MiB, so a 512K context needs
-a 24 GB card. One 512K retrieval prompt returned all three codes.
+The v0.4.1 runner used WikiText, a prewarmed n-gram table, 1,024-token
+prefill chunks and a 512K KV allocation. Short columns show medians of three
+runs, 256K and 512K one run each. Prefill is for plain decode. Hybrid drafts
+in `tools/qwen4_run.py` matched the plain output here. They depend on the text.
+At 512K only 51% of output 8-grams were distinct, which favors copying.
 
-**About the HumanEval score.** One greedy attempt per problem, thinking off, 2,048 tokens at most. The two models differ on 15
-problems, 11 to 4 in favor of 2.9 bits (exact McNemar p = 0.12), so the gain is likely but not proven by this test. The 2.25-bit
-score used the v0.4.0 prefill. On the same prompts and grader llama.cpp solved 151 with a 2-bit GGUF and 153 with Q4_K_M.
+Whole-card peak was **18,432 MiB** in speed runs and **18,797 MiB** in a
+separate 512K retrieval run that recovered three of three codes. That tests
+recall on one prompt. [Qwen's native window](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+is 1,048,576 positions. NaBi's measured limit is **524,288**.
 
-**Chunked prefill changes the last digits of the logits,** so greedy text can differ from v0.4.0. `--prefill-chunk 0`
-restores the old path bit for bit and saves about 0.7 GB of GPU memory.
+| HumanEval, one greedy attempt, thinking off | Solved | pass@1 |
+|---|---:|---:|
+| NaBi 2.9-bit, fast prefill | 146/164 | 89.0% |
+| NaBi 2.25-bit, old prefill | 139/164 | 84.8% |
+| llama.cpp UD-IQ2_XXS | 151/164 | 92.1% |
+| llama.cpp UD-Q4_K_M | 153/164 | 93.3% |
+
+All used the same prompts and grader, 4,096 positions and up to 2,048 new
+tokens. The 2.9-bit result used greedy hybrid decoding. The other three scores
+came from an earlier pod. The two NaBi runs differed on 15 tasks, 11 to 4
+in favor of 2.9 bits (exact McNemar p = 0.12). Both the weights and the
+prefill path changed. The GGUFs solved more tasks in these runs.
+
+On the earlier 4090, UD-Q4_K_M ran out of GPU memory at 256K and 512K. UD-IQ2_XXS
+reached 512K with q8 KV. The [same-pod benchmark](docs/BAKEOFF.md) compares
+current builds of NaBi, llama.cpp and ExLlamaV3 (EXL3) on identical token
+IDs and records out-of-memory results separately.
+
+### Qwen4 packs and runner
+
+| Name | Routed experts at 3.25 bits | Download | GPU memory at 512K, PRO-Q4 |
+|---|---:|---:|---:|
+| `qwen4-35b:2.9bit`, `qwen4-35b` | 65% | 25.57 GB | 19.71 GB |
+| `qwen4-35b:2.25bit` | 25% | 23.96 GB | 17.73 GB |
+| `qwen4-35b:3.25bit` | 100% | reserved, unpublished | |
+
+For terminal chat run `./bin/nabi run qwen4-35b` after stopping the server.
+The old names `qwen4-35b-a3b` (2.25 bits) and `qwen4-35b-a3b-2.9bit` still
+work. `--kv pro-q8` uses 2.4 GiB more at 512K and scored 145/164 on HumanEval.
+
+With 2.25 bits on a 4090, chunked prefill raised 512K throughput to 6,596
+tokens/s (79 seconds, previously 9 minutes). It can change the last digits
+of logits and occasionally the decoded text. The [standalone runner guide](docs/QWEN4_NABI_V5.md)
+covers hybrid generation, token files and `--prefill-chunk 0` for the older
+path, which saves about 0.7 GB of GPU memory.
 
 ### v0.4.0 measurements at 512K on three cards
 
@@ -60,33 +147,9 @@ The 4090 recovered all three codes in one 512K retrieval prompt. The separate ke
 suite had unresolved reference or driver issues on these RTX hosts. See the
 [runner guide and measurement details](docs/QWEN4_NABI_V5.md) for the commands and limitations.
 
-### Run Qwen4 on one GPU
-
-The `-cuda` archive of `scripts/build_release.sh --qwen4-engine build` has this engine ready for RTX 30, 40 and 50 and needs only a driver.
-To build it yourself, use the [v0.4.1 source](https://github.com/colt2822/nabi/tree/v0.4.1) on Linux with a C++17 compiler,
-Make, zlib development headers, Python 3.10+ and CUDA. The Qwen4 executable is built separately
-from the Qwen3 CLI, server and CPU release archive. From the source directory, set `QWEN4_ARCH`
-to `86` for the RTX 3090, `89` for the 4090 or `120` for the 5090 (CUDA 12.8 or later).
-
-```bash
-make -B qwen4-cuda QWEN4_ARCH=89
-python3 -m pip install numpy tokenizers huggingface_hub
-hf download colt2822/Qwen4-35B-A3B-NABI-2.9bit --local-dir models/qwen4
-(cd models/qwen4 && sha256sum -c SHA256SUMS)
-M=models/qwen4
-python3 tools/qwen4_run.py chat --engine build/nabi_qwen4_cuda \
-  --nabi $M/qwen4_35b_a3b_65_35.nabi --ngram $M/qwen4_35b_a3b_25_75.ngram_q4 --tokenizer $M/tokenizer.json \
-  --kv pro-q4 --prewarm-ngram --max-seq 524288 --spec hybrid \
-  --prompt "What is the capital of France?"
-```
-
-The launcher defaults to GPU 0 and respects `CUDA_VISIBLE_DEVICES`. The download is about 26 GB.
-The 10.56 GB n-gram table stays in host memory when enough RAM is available. Reduce `--max-seq`
-to save GPU memory. The limit counts both prompt and output tokens.
-
 ### Qwen4 in `nabi run` and `nabi serve`
 
-After `make -B qwen4-cuda QWEN4_ARCH=89`, the ordinary commands work with Qwen4 too. They need no Python packages
+With the engine from the `-cuda` archive, the Docker image or `make -B qwen4-cuda`, the ordinary commands work with Qwen4 too. They need no Python packages
 besides the Hugging Face downloader.
 
 ```bash
@@ -141,9 +204,9 @@ The RTX 3060 Ti ran at 59.7 tok/s during power measurements. The other decode sp
 
 ### Install a Linux x86-64 release
 
-Download [the v0.4.1 CPU archive](https://github.com/colt2822/nabi/releases/download/v0.4.1/nabi-v0.4.1-linux-x86_64-cpu.tar.gz),
-[install.sh](https://github.com/colt2822/nabi/releases/download/v0.4.1/install.sh) and
-[SHA256SUMS](https://github.com/colt2822/nabi/releases/download/v0.4.1/SHA256SUMS) into one directory.
+Download [the v0.5.0 CPU archive](https://github.com/colt2822/nabi/releases/download/v0.5.0/nabi-v0.5.0-linux-x86_64-cpu.tar.gz),
+[install.sh](https://github.com/colt2822/nabi/releases/download/v0.5.0/install.sh) and
+[SHA256SUMS](https://github.com/colt2822/nabi/releases/download/v0.5.0/SHA256SUMS) into one directory.
 The installer checks the archive before unpacking. It also works inside an already extracted release.
 Installation requires no network, compiler, toolkit or root access.
 
@@ -199,6 +262,7 @@ For inference from a checkout, build with `make -j2 nabi` (CPU) or `make -j2 nab
 | `./bin/nabi list` | Show installed models, incomplete downloads and available aliases. |
 | `./bin/nabi run qwen3-14b` | Chat in the terminal. Append a quoted prompt for one reply, or pipe text to stdin. |
 | `./bin/nabi serve qwen3-14b` | Start the Web UI and both APIs on one port. Set `--port` to change it. |
+| `./bin/nabi setup cline --check` | [Configure Cursor, Cline, Aider or OpenClaw](docs/CLIENTS.md) and verify the endpoint. |
 | `./bin/nabi bench qwen3-14b --json` | Measure greedy prefill and decode, sample GPU power when available, and report file checks. |
 | `./bin/nabi rm qwen3-14b` | Delete that alias and its files from the local store. |
 
@@ -398,22 +462,71 @@ The model stays loaded regardless of `keep_alive`. Use the CLI for downloads and
 
 ## Docker
 
-Compose publishes `127.0.0.1:8080` and shares the host model store. The server binds to all interfaces
-inside the container, so set a bearer key first. Keep the same key in the shell for subsequent commands.
+The [NaBi image](https://github.com/colt2822/nabi/pkgs/container/nabi) ships
+the release kit, cuBLAS and the Qwen4 runner for **Linux x86-64 and RTX 30, 40 and 50**. Only the RTX 4090 was measured.
+Use Docker Compose with the NVIDIA Container Toolkit or the
+[RunPod template](docs/RUNPOD_TEMPLATE.md). Set `NABI_GPU_ID` to the UUID
+of one GPU allocated to this server. Compose requires an explicit selection.
 
 ```bash
-mkdir -p "${NABI_HOME:-$HOME/.nabi}"
-export NABI_UID="$(id -u)" NABI_GID="$(id -g)"
-export NABI_API_KEY="$(openssl rand -hex 16)"
-docker compose build nabi
-docker compose run --rm nabi pull qwen3-14b
-docker compose up nabi
+export NABI_GPU_ID='GPU-REPLACE-WITH-YOUR-ALLOCATED-UUID'
+export NABI_API_KEY="$(openssl rand -hex 32)"
+docker compose up -d
+docker compose logs -f nabi
+# After startup, from another terminal with the same key
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS -H "Authorization: Bearer $NABI_API_KEY" http://127.0.0.1:8080/v1/models
 ```
 
-For NVIDIA, install the NVIDIA Container Toolkit and run `docker compose up --build nabi-gpu` in place
-of the last command. Both services use the same port. Run `export NABI_MODEL=qwen3-32b` after pulling that
-alias to serve it. To try the CPU image without weights, run `docker run --rm nabi:cpu run --mock "Hello"`
-after the build.
+Compose pulls `ghcr.io/colt2822/nabi:latest` after the first stable tag is
+published. Set `NABI_TAG` to pin a published tag. The server listens on
+`0.0.0.0:8080` inside the container and Compose publishes only
+`127.0.0.1:8080`. First start pulls and verifies `qwen4-35b:2.9bit` (25.57 GB).
+The named `nabi-cache` volume keeps models and warm snapshots under `/data`
+across `docker compose down`. The process runs as UID/GID 1000.
+The defaults are `NABI_CTX=524288`, `NABI_KV=pro-q4` and thinking off.
+Override `NABI_MODEL`, `NABI_CTX` or `NABI_KV` before starting Compose.
+A command after the image name invokes the CLI directly, for example
+`docker run --rm ghcr.io/colt2822/nabi:latest run --mock Hello`.
+
+## Persistent repository warmup
+
+Use Git and a current Qwen4 v5 CUDA runner with PRO-Q4 or PRO-Q8. Start with
+a downloaded model and stop any server occupying the same GPU before warming.
+
+```bash
+bin/nabi warm ./project --name project
+bin/nabi warm --list
+bin/nabi run qwen4-35b --warm project "Where is the cache initialized?"
+bin/nabi serve --warm project       # Ctrl-C to stop
+bin/nabi warm --rm project
+```
+
+`warm` defaults to `--model qwen4-35b` and `--kv pro-q4`. Use `--ctx` to
+limit the window. A prefix must leave room for the question and reply.
+The snapshot records the selected model and KV format. To use the same
+volume from Compose, start with the server stopped and the model pulled.
+
+```bash
+docker compose run --rm -v "$PWD/project:/repo:ro" nabi warm /repo --name project
+NABI_WARM=project docker compose up -d
+```
+
+Files are ordered by relative path. Git applies nested `.gitignore` rules
+even to tracked files. Symlinks, binary and non-UTF-8 files, Git metadata,
+`.env` and `.env.*`, `.ssh`, `.key` and `.pem` files are skipped. **Exclude
+other credentials and private material yourself.** Anyone who can query the
+warmed server can ask about the included content.
+
+Each name lives in `~/.cache/nabi/warm/<name>/`. The manifest hashes relative
+paths and file contents. `state.bin` contains token IDs, PRO-KV, the sparse
+index and recurrent state. Treat it like a copy of your code. Loading checks
+the state, model, tokenizer and n-gram table, then restores the prefix before
+the first request. It needs no checkout. Re-run `warm` with the same name
+to capture edits and restart the server to pick up the replacement.
+OpenAI responses include reused positions in
+`usage.prompt_tokens_details.cached_tokens`. The prefix still counts
+toward the context limit. See [Qwen4 serving](docs/QWEN4_NABI_V5.md#serving).
 
 ## Options worth knowing
 
@@ -441,6 +554,9 @@ mounts are incompatible with PRO-KV. The first save or load on an engine also ha
 `--help` lists the rest.
 
 ## Compare local inference servers
+
+For the Qwen4 **4K to 512K ladder and HumanEval** on NaBi, llama.cpp and EXL3, use
+[`tools/nabi_bakeoff.py`](docs/BAKEOFF.md). The streaming client below measures existing HTTP servers.
 
 Run the standard-library-only client from the checkout or an unpacked release.
 
@@ -526,7 +642,7 @@ python3 tools/nabi_run.py --nabi model.nabi --chat --prompt 'Why is the sky blue
 ## Build release archives
 
 On a Linux x86-64 builder with GCC, zlib development headers, Python 3.10+ and GNU utilities,
-run `scripts/build_release.sh`. The default version comes from Git. Use `--version v0.4.1` and
+run `scripts/build_release.sh`. The default version comes from Git. Use `--version v0.5.0` and
 `--out-dir DIR` to override the name and `dist/` destination. Build on the oldest glibc you
 intend to support. For repeat builds use the same toolchain, source and `SOURCE_DATE_EPOCH`
 (defaults to the last commit time).
@@ -534,7 +650,18 @@ intend to support. For repeat builds use the same toolchain, source and `SOURCE_
 The builder writes `nabi-<version>-linux-x86_64-cpu.tar.gz`, `install.sh` and `SHA256SUMS`.
 To add a CUDA tarball with the Qwen4 engine, pass `--qwen4-engine build`. It compiles one program for RTX 30, 40 and 50 with nvcc 12.8 or newer.
 For the other models supply `--cuda-lib build/libnabi_cuda.so` from a matching `make cuda-engine`
-build. No CUDA library is picked up implicitly. Each archive is extracted under `/tmp` and
+build. The Docker image needs the Qwen4 engine. `--qwen4-engine` also takes a program that was built before, for the same four architectures.
+
+```bash
+make -j2 cuda-engine
+scripts/build_release.sh --cuda-lib build/libnabi_cuda.so --qwen4-engine build
+docker build -t nabi:local .
+docker run --rm nabi:local run --mock Hello
+```
+
+The Dockerfile consumes the verified kit in `dist/`. `--target cpu` needs only the CPU kit.
+The [tag workflow](.github/workflows/docker.yml) builds and tests the image before publishing.
+No CUDA library is picked up implicitly. Each archive is extracted under `/tmp` and
 checked with `doctor` and `bench --mock` on a Python-only PATH. These checks cover the CPU
 runtime. Validate CUDA inference separately on the intended cards. Verify all outputs with
 `(cd dist && sha256sum -c SHA256SUMS)`.
@@ -562,6 +689,9 @@ run `NABI_GPU=0 NVCC=nvcc NABI_Q4_ARCH=sm_89 make test_nabi_qwen4_ops.run`.
 | `tools/nabi_run.py` | Run one prompt |
 | `tools/qwen4_run.py`, `src/nabi_qwen4_cuda.cu` | Standalone [Qwen4 v5](docs/QWEN4_NABI_V5.md) text runner and benchmarks |
 | `bin/nabi`, `tools/nabi_ux.py` | Chat, serving and benchmarks |
+| `tools/nabi_warm.py`, `src/nabi_qwen4_warm.h` | Named, persistent Qwen4 repository snapshots |
+| `tools/nabi_setup.py` | Client configuration and live API checks |
+| `tools/nabi_bakeoff.py` | Same-pod Qwen4 benchmarks and receipts |
 | `tools/nabi_pull.py` | Model names and tags, download, verification |
 | `tools/nabi_qwen4.py`, `src/nabi_qwen4_session.h` | Qwen4 behind the server: chat format, tool calls, conversations |
 | `tools/nabi_serve.py`, `tools/nabi_webui.py` | OpenAI and Ollama endpoints, built-in chat page |

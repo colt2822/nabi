@@ -9,7 +9,7 @@ inspector, `build/nabi` and the CPU binary release handle earlier formats only.
 ## Build and run
 
 **The `-cuda` release archive needs no build.** Its `build/nabi_qwen4_cuda` has kernels for sm_80, sm_86, sm_89 and sm_120, which
-covers RTX 30, 40 and 50. It needs an NVIDIA driver and glibc 2.34 (Ubuntu 22.04) or newer, and no CUDA toolkit. cuBLAS is looked up at
+covers RTX 30, 40 and 50. It needs an NVIDIA driver and glibc 2.35 (Ubuntu 22.04) or newer, and no CUDA toolkit. cuBLAS is looked up at
 run time, see [Prompts in chunks](#prompts-in-chunks). The rest of this section is for a build from source.
 
 Use Linux x86-64 with a CUDA toolkit and compatible driver, a C++17 compiler, GNU Make,
@@ -22,7 +22,7 @@ RTX builds used the following settings for the measured runs.
 | RTX 4090 | 89 | 12.4 |
 | RTX 5090 | 120 | 12.8 |
 
-Run these commands from the [NaBi v0.4.1 source tree](https://github.com/colt2822/nabi/tree/v0.4.1).
+Run these commands from the [NaBi v0.5.0 source tree](https://github.com/colt2822/nabi/tree/v0.5.0).
 The example builds for the RTX 4090. Use `-B` when changing cards to rebuild the executable.
 
 ```bash
@@ -231,3 +231,21 @@ Defaults are temperature 1, top-p 0.95 and top-k 20. "Before" took the logits to
 tokens took 224 s, and the model found the three codes hidden in it. That is one run. Without `--ctx` the launcher takes 524,288 at most.
 
 Limits: one request at a time, no `--batch-scheduler` and no KV vault files.
+
+### Persistent prefixes
+
+`bin/nabi warm ./project --name code` prefills a separate reference message once.
+`bin/nabi serve --warm code` and `bin/nabi run qwen4-35b --warm code "What does this project do?"`
+restore it ahead of the per-request reasoning, tools and messages. Only
+`pro-q4` and `pro-q8` support this path. A server uses the version it opened
+until it exits. Rebuilding or removing that name leaves existing sessions intact.
+
+The runner's `warm-save FILE` writes the token history, the live mark (DeltaNet,
+convolution history and index rings), the centering means and calibration keys,
+the occupied PRO-KV pages and the pooled Q8 index. The same goes for the draft
+layer, so a restored prefix has hybrid drafts as well. `--no-spec` can read it too.
+`warm-load IDS FILE` reads those bytes into the matching allocations, restores
+the two preceding token IDs for the n-gram layer, writes the prefix IDs to
+`IDS` and pins the first mark. New requests can rewind to it after diverging.
+The manifest records the input file identities and a SHA-256 of the native file.
+Keep both files private. The state format is versioned in `src/nabi_qwen4_warm.h`.

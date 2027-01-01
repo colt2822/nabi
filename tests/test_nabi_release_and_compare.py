@@ -89,6 +89,9 @@ class Release(Case):
         self.assertTrue(doctor["ready"])
         self.assertFalse(doctor["build"]["compiler"])
         self.assertTrue(self.isolated(nabi, "bench", "--mock")["verification"]["ok"])
+        self.assertEqual(self.isolated(nabi, "setup", "aider")["model"], "openai/qwen4-35b:2.9bit")
+        self.command(sys.executable, "-B", root / "tools/nabi_bakeoff.py", "--mock", "--contexts", "4K", "--out", "demo")
+        self.assertEqual(json.loads((self.tmp / "demo.json").read_text())["mode"], "mock")
         model = self.tmp / "tiny.nabi"
         e2e.write_model(model, e2e.fmt.P3250, dict(e2e.DIMS, vocab=320))
         (self.tmp / "tokenizer.json").write_text(json.dumps(e2e.toy.train(20)))
@@ -144,10 +147,12 @@ class Release(Case):
         self.command(self.dist / "install.sh", env=env)
         cpu = link.resolve()
         self.assertFalse((cpu.parents[1] / "build/libnabi_cuda.so").exists())
+        self.assertFalse((cpu.parents[1] / "build/nabi_qwen4_cuda").exists())
         self.command(self.dist / "install.sh", "--cuda", env=env)
         self.assertEqual((link.resolve().parents[1] / "build/libnabi_cuda.so").read_bytes(), self.placeholder.read_bytes())
         self.assertEqual((link.resolve().parents[1] / "build/nabi_qwen4_cuda").read_bytes(), self.engine.read_bytes())
         self.assertTrue((link.resolve().parents[1] / "tools/qwen4_run.py").is_file())
+        self.assertIn("MANIFEST", self.command(link, "warm", "--list", env=env).stdout)
         self.command(self.dist / "install.sh", env=env)
         self.assertEqual(link.resolve(), cpu)
         self.assertFalse((cpu.parents[1] / "build/nabi_qwen4_cuda").exists())
@@ -155,6 +160,49 @@ class Release(Case):
         self.command(ROOT / "scripts/build_release.sh", "--cuda-lib", self.archive, "--out-dir", self.tmp, status=1)
         # an engine for one card is not for a release
         self.assertIn("80 86 89 120", self.command(ROOT / "scripts/build_release.sh", "--qwen4-engine", self.placeholder, "--out-dir", self.tmp, status=1).stderr)
+
+
+class DockerEntrypoint(Case):
+    """Run the actual entrypoint and model lookup against an isolated CLI stand-in."""
+
+    def setUp(self):
+        super().setUp()
+        kit = self.tmp / "release kit"
+        (kit / "bin").mkdir(parents=True)
+        (kit / "tools").mkdir()
+        shutil.copy(ROOT / "tools/nabi_pull.py", kit / "tools")
+        cli = kit / "bin/nabi"
+        cli.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        cli.chmod(0o755)
+        (self.tmp / "nabi").symlink_to(cli)
+        self.entry = ROOT / "scripts/docker-entrypoint.sh"
+        self.env = dict(PATH=f"{self.tmp}:{os.environ['PATH']}", HOME=str(self.tmp), NABI_HOME=str(self.tmp / ".nabi"))
+
+    def test_requires_key_before_pull_and_preserves_cli_arguments(self):
+        p = self.command(self.entry, "serve", env=self.env, status=2)
+        self.assertIn("NABI_API_KEY", p.stderr)
+        self.assertFalse(p.stdout)
+        args = ["run", "--mock", "two words"]
+        self.assertEqual(json.loads(self.command(self.entry, *args, env=self.env).stdout), args)
+
+    def test_startup_resumes_an_incomplete_model_and_starts_offline_when_ready(self):
+        self.env.update(NABI_MODEL="qwen4-35b:2.9bit", NABI_API_KEY="test-only", NABI_KV="pro-q4", NABI_CTX="524288", NABI_WARM="saved")
+        def start():
+            result = self.command(self.entry, "serve", env=self.env)
+            self.assertNotIn(self.env["NABI_API_KEY"], result.stdout + result.stderr)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+        alias = self.env["NABI_MODEL"]
+        pull = ["pull", alias]
+        serve = ["serve", alias, "--backend", "cuda", "--host", "0.0.0.0", "--port", "8080", "--no-think",
+                 "--ctx", "524288", "--kv", "pro-q4", "--warm", "saved"]
+        self.assertEqual(start(), [pull, serve])
+        folder = Path(self.env["NABI_HOME"]) / "models" / ux.MODELS[alias]["folder"]
+        folder.mkdir(parents=True)
+        for name in ux.MODELS[alias]["v5"]:
+            (folder / name).touch()
+        self.assertEqual(start(), [serve])
+        (folder / ux.INCOMPLETE).touch()
+        self.assertEqual(start(), [pull, serve])
 
 
 class Service(Case):
