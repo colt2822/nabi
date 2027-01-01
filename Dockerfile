@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates libgomp1 libssl3 python3-venv zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/hf \
-    && /opt/hf/bin/pip install --no-cache-dir --only-binary=:all: huggingface_hub==1.4.1
+    && /opt/hf/bin/pip install --no-cache-dir --only-binary=:all: huggingface_hub==1.4.1 click
 
 FROM tools AS kit
 WORKDIR /dist

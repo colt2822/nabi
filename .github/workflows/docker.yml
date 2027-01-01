@@ -3,6 +3,11 @@ name: Publish NaBi Docker image
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch: # again for a published version, when only the image needed a fix
+    inputs:
+      version:
+        description: Version tag of the image, such as v0.5.0
+        required: true
 
 permissions:
   contents: read
@@ -10,6 +15,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/colt2822/nabi
+  VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
   publish:
@@ -24,32 +30,32 @@ jobs:
       - name: Build the Linux x86-64 release kit without a GPU
         run: |
           docker run --rm -v "$PWD:/src" -w /src \
-            -e NVIDIA_VISIBLE_DEVICES=void -e GITHUB_REF_NAME \
+            -e NVIDIA_VISIBLE_DEVICES=void -e VERSION \
             -e SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
             nvidia/cuda:12.8.1-devel-ubuntu22.04 bash -ec '
               apt-get update
               apt-get install -y --no-install-recommends build-essential libssl-dev python3 zlib1g-dev
               make -j2 cuda-engine
-              scripts/build_release.sh --version "$GITHUB_REF_NAME" \
+              scripts/build_release.sh --version "$VERSION" \
                 --cuda-lib build/libnabi_cuda.so --qwen4-engine build
             '
 
       - name: Assemble and smoke-test the image on CPU
         run: |
           docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
-            --tag "$IMAGE:$GITHUB_REF_NAME" .
-          docker run --rm --network none "$IMAGE:$GITHUB_REF_NAME" run --mock Hello
-          docker run --rm --network none --entrypoint sh "$IMAGE:$GITHUB_REF_NAME" -ec '
+            --label "org.opencontainers.image.version=$VERSION" \
+            --tag "$IMAGE:$VERSION" .
+          docker run --rm --network none "$IMAGE:$VERSION" run --mock Hello
+          docker run --rm --network none --entrypoint sh "$IMAGE:$VERSION" -ec '
             test "$(id -u)" -ne 0
             test -w "$HOME"
             ! command -v cc
             ! command -v nvcc
-            hf --version
+            hf version
             nabi warm --list
             ! ldd /opt/nabi/lib/nabi/*/build/nabi_qwen4_cuda | grep "not found"
           '
-          id=$(docker run -d --network none "$IMAGE:$GITHUB_REF_NAME" serve --mock)
+          id=$(docker run -d --network none "$IMAGE:$VERSION" serve --mock)
           trap 'docker logs "$id"; docker rm -f "$id"' EXIT
           for _ in {1..30}; do
             if docker exec "$id" python3 -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)"; then
@@ -68,8 +74,8 @@ jobs:
 
       - name: Publish the tested tag and update latest for stable releases
         run: |
-          docker push "$IMAGE:$GITHUB_REF_NAME"
-          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            docker tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:latest"
+          docker push "$IMAGE:$VERSION"
+          if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
             docker push "$IMAGE:latest"
           fi
