@@ -49,8 +49,13 @@ class Release(Case):
         cls.placeholder = Path(tmp.name) / "fixture.so"
         subprocess.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", "-x", "c", "-", "-o", cls.placeholder],
                        input=b"void nabi_cuda_create(void) {}\n", check=True)
+        # This one is started, as the real engine is, to ask for its cards.
+        cls.engine = Path(tmp.name) / "engine"
+        subprocess.run([os.environ.get("CC", "cc"), "-x", "c", "-", "-o", cls.engine], check=True, input=b"""#include <stdio.h>
+            static const char built_for[] = "NABI_QWEN4_ARCHS=80 86 89 120";
+            int main(int n, char **v) { (void)v; return n == 2 ? puts(built_for + 17) < 0 : 1; }""")
         p = subprocess.run([ROOT / "scripts/build_release.sh", "--version", "test-1", "--out-dir", cls.dist,
-                            "--cuda-lib", cls.placeholder],
+                            "--cuda-lib", cls.placeholder, "--qwen4-engine", cls.engine],
                            env=env, capture_output=True, text=True, timeout=180)
         if p.returncode:
             raise AssertionError(p.stdout + p.stderr)
@@ -75,7 +80,7 @@ class Release(Case):
                 self.assertTrue(item.name == self.name or item.name.startswith(self.name + "/"))
                 self.assertTrue(item.isfile() or item.isdir())
                 self.assertEqual((item.uid, item.gid, item.mtime), (0, 0, 1700000000))
-                self.assertNotRegex(item.name, r"(/src/|/include/|__pycache__|/\.env$|\.nabi$|libnabi_cuda\.so)")
+                self.assertNotRegex(item.name, r"(/src/|/include/|__pycache__|/\.env$|\.nabi$|libnabi_cuda\.so|nabi_qwen4_cuda$)")
         self.command("tar", "-xzf", self.archive)
         root = self.tmp / "new location"
         (self.tmp / self.name).rename(root)
@@ -141,10 +146,15 @@ class Release(Case):
         self.assertFalse((cpu.parents[1] / "build/libnabi_cuda.so").exists())
         self.command(self.dist / "install.sh", "--cuda", env=env)
         self.assertEqual((link.resolve().parents[1] / "build/libnabi_cuda.so").read_bytes(), self.placeholder.read_bytes())
+        self.assertEqual((link.resolve().parents[1] / "build/nabi_qwen4_cuda").read_bytes(), self.engine.read_bytes())
+        self.assertTrue((link.resolve().parents[1] / "tools/qwen4_run.py").is_file())
         self.command(self.dist / "install.sh", env=env)
         self.assertEqual(link.resolve(), cpu)
+        self.assertFalse((cpu.parents[1] / "build/nabi_qwen4_cuda").exists())
         self.assertTrue(self.isolated(link, "doctor")["ready"])
         self.command(ROOT / "scripts/build_release.sh", "--cuda-lib", self.archive, "--out-dir", self.tmp, status=1)
+        # an engine for one card is not for a release
+        self.assertIn("80 86 89 120", self.command(ROOT / "scripts/build_release.sh", "--qwen4-engine", self.placeholder, "--out-dir", self.tmp, status=1).stderr)
 
 
 class Service(Case):

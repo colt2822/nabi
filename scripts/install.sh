@@ -37,7 +37,7 @@ fi
 sha256sum --strict --quiet -c SHA256SUMS
 name=$(cat RELEASE)
 echo "$name" | grep -Eq '^nabi-[A-Za-z0-9._+-]+-linux-x86_64-(cpu|cuda)$' || fail "invalid RELEASE"
-[ "$variant" = cpu ] || [ -f build/libnabi_cuda.so ] || fail "this is a CPU archive"
+[ "$variant" = cpu ] || [ -f build/libnabi_cuda.so ] || [ -f build/nabi_qwen4_cuda ] || fail "this is a CPU archive"
 mkdir -p -- "$prefix/lib/nabi" "$prefix/bin"
 store="$prefix/lib/nabi"
 dest="$store/$name"

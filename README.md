@@ -62,7 +62,8 @@ suite had unresolved reference or driver issues on these RTX hosts. See the
 
 ### Run Qwen4 on one GPU
 
-Use the [v0.4.1 source](https://github.com/colt2822/nabi/tree/v0.4.1) on Linux with a C++17 compiler,
+The `-cuda` archive of `scripts/build_release.sh --qwen4-engine build` has this engine ready for RTX 30, 40 and 50 and needs only a driver.
+To build it yourself, use the [v0.4.1 source](https://github.com/colt2822/nabi/tree/v0.4.1) on Linux with a C++17 compiler,
 Make, zlib development headers, Python 3.10+ and CUDA. The Qwen4 executable is built separately
 from the Qwen3 CLI, server and CPU release archive. From the source directory, set `QWEN4_ARCH`
 to `86` for the RTX 3090, `89` for the 4090 or `120` for the 5090 (CUDA 12.8 or later).
@@ -104,7 +105,7 @@ The names of v0.4, `qwen4-35b-a3b` (2.25 bits) and `qwen4-35b-a3b-2.9bit`, still
 `--kv pro-q8` stores keys and values with 8 bits and takes 2.4 GiB more at 512K; on HumanEval it scored like PRO-Q4 (145 and 146 of 164).
 Without `--ctx` the launcher takes the longest context that fits the card.
 
-**The server decodes one token per pass.** The hybrid drafts above need greedy decoding and are only in `tools/qwen4_run.py`.
+**The server uses the hybrid drafts above, also with a temperature.** They change the speed and not the reply; `--no-spec`, or `--drafts off` for `tools/nabi_serve.py`, turns them off.
 
 ## Qwen3 on CPU and CUDA
 
@@ -531,7 +532,8 @@ intend to support. For repeat builds use the same toolchain, source and `SOURCE_
 (defaults to the last commit time).
 
 The builder writes `nabi-<version>-linux-x86_64-cpu.tar.gz`, `install.sh` and `SHA256SUMS`.
-To add a CUDA tarball, supply `--cuda-lib build/libnabi_cuda.so` from a matching `make cuda-engine`
+To add a CUDA tarball with the Qwen4 engine, pass `--qwen4-engine build`. It compiles one program for RTX 30, 40 and 50 with nvcc 12.8 or newer.
+For the other models supply `--cuda-lib build/libnabi_cuda.so` from a matching `make cuda-engine`
 build. No CUDA library is picked up implicitly. Each archive is extracted under `/tmp` and
 checked with `doctor` and `bench --mock` on a Python-only PATH. These checks cover the CPU
 runtime. Validate CUDA inference separately on the intended cards. Verify all outputs with

@@ -8,6 +8,10 @@ inspector, `build/nabi` and the CPU binary release handle earlier formats only.
 
 ## Build and run
 
+**The `-cuda` release archive needs no build.** Its `build/nabi_qwen4_cuda` has kernels for sm_80, sm_86, sm_89 and sm_120, which
+covers RTX 30, 40 and 50. It needs an NVIDIA driver and glibc 2.34 (Ubuntu 22.04) or newer, and no CUDA toolkit. cuBLAS is looked up at
+run time, see [Prompts in chunks](#prompts-in-chunks). The rest of this section is for a build from source.
+
 Use Linux x86-64 with a CUDA toolkit and compatible driver, a C++17 compiler, GNU Make,
 zlib development headers and Python 3.10+. Choose the architecture for your card. The three
 RTX builds used the following settings for the measured runs.
@@ -163,9 +167,13 @@ them against the greedy decoder. `speed --spec off hybrid` compares those two mo
 
 ### Prompts in chunks
 
-Builds for `QWEN4_ARCH` 86, 89 and 120, which link cuBLAS, read a prompt of more than 32 tokens in chunks of
+Builds for `QWEN4_ARCH` 80, 86, 89 and 120 read a prompt of more than 32 tokens in chunks of
 1,024. This needs a PRO-KV cache and about 0.7 GB of work space. On an RTX 4090 it reads 64K tokens at about 8,200 tok/s
 and 512K at about 6,600; passes of 32 reach about 1,000. Decoding runs the same kernels as before.
+
+This needs `libcublas.so.12` with `libcublasLt.so.12` next to it. The program loads them when it starts, from `$NABI_CUBLAS`, its own
+directory, the system's library path or a CUDA toolkit. `nabi` also finds `pip install nvidia-cublas-cu12`. Without them everything
+works, and prompts are read in passes of 32, with a note at the start.
 
 - `--prefill-chunk N` sets the chunk, a multiple of 32 up to 2,048. `--prefill-chunk 0` goes back to passes of 32.
 - `--prefill-math int` computes the dense projections with the INT8 kernels instead of `cublasGemmEx`. It is slower.
@@ -183,11 +191,12 @@ bin/nabi serve qwen4-35b                     # or: python3 tools/nabi_serve.py -
 python3 tools/qwen4_run.py session "${ENGINE[@]}" --ids sample.u32
 ```
 
-Run the last command once per card before relying on the server. It continues and rewinds conversations and compares the logits
-with those of the same prompt read afresh: identical bits with passes of 32, its default. **The commands below compile for sm_61 and
-sm_89 and their bookkeeping is tested without a GPU, but this check has not been run on a card yet.**
+The last command checks a card. It continues and rewinds conversations and compares the logits
+with those of the same prompt read afresh: identical bits with passes of 32, its default. It passed on an RTX 4090 at
+64, 2,040 and 5,000 tokens. With chunks, the default of the server, a prompt that goes on from an earlier one is cut elsewhere than a fresh one, so
+a greedy reply may use other words than without the cache.
 
-The server sends the executable `match`, `open` and `next`. Keys and values stay at their positions, so returning to an earlier
+The server sends the executable `match`, `open`, `step`, `pick` and `keep`; the head of `src/nabi_qwen4_cuda.cu` describes them. Keys and values stay at their positions, so returning to an earlier
 token is free for them. The DeltaNet states exist only for the last token, so the executable copies them to host RAM
 (64 MB each, four at most) after the system messages and after the last complete message of every prompt. A prompt
 that goes on from the last one, edits the last answer, or starts another chat with the same system prompt and tools
@@ -197,4 +206,28 @@ The chat format is that of `encoding_qwen4.py` in the original repository: the r
 OpenAI's `none`, `minimal`, `medium` become `off`, `low`, `high`), reasoning of earlier turns kept if the client sends `reasoning_content`, and
 tool calls as `<function=NAME><parameter=KEY>`. Defaults are temperature 1, top-p 0.95, top-k 20.
 
-Limits: one request at a time, a token per pass without drafts, no `--batch-scheduler` and no KV vault files.
+**Tokens are chosen on the card.** `src/nabi_qwen4_sample.cuh` does temperature, top-k and top-p there, and no logits come to the
+host. For a grammar the server sends the shorter of two lists, the ids that are allowed or those that are not; for a penalty it sends the
+changes. The random number of a token depends on the seed, the position and the id only. A test holds the tokens that can be drawn, and
+how often they are, against `src/nabi_sample.c`. The two do not draw the same token for the same seed.
+
+**Hybrid drafts are on.** A pass checks up to three guesses, from the model's own draft layer or copied from the text. A guess counts
+only if it is the token that is drawn at its position anyway, so a seed gives the same reply with `--drafts off`. Where a grammar is in force
+with a temperature above 0, and with penalties, a pass has one token. A conversation keeps the state of the draft layer as well.
+
+Measured over HTTP on one RTX 4090 with the 2.9-bit model, 512K positions, PRO-Q4 and replies of 342 to 400 tokens, in tok/s, medians of three.
+Defaults are temperature 1, top-p 0.95 and top-k 20. "Before" took the logits to the host and had no drafts.
+
+| Prompt | Setting | Before | Drafts off | Hybrid drafts |
+|---|---|---:|---:|---:|
+| Explanation | greedy | 190.1 | 193.7 | 288.8 |
+| Explanation | defaults | 136.8 | 189.5 | 268.4 |
+| Code | greedy | 190.6 | 194.7 | 412.8 |
+| Code | defaults | 139.0 | 191.7 | 393.7 |
+| Story | greedy | 190.4 | 194.6 | 254.8 |
+| Story | defaults | 141.5 | 191.4 | 232.5 |
+
+`--ctx 1048576` holds the 1,048,576 positions that the model declares. On the 4090 the card then used 22,066 MiB at most. A prompt of a million
+tokens took 224 s, and the model found the three codes hidden in it. That is one run. Without `--ctx` the launcher takes 524,288 at most.
+
+Limits: one request at a time, no `--batch-scheduler` and no KV vault files.

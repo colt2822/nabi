@@ -7,16 +7,24 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 out="$root/dist"
 version=
 cuda_lib=
+qwen4=
+qwen4_archs="80 86 89 120"   # RTX 30 and A100, RTX 40, RTX 50: one program with kernels for all of them
 
 usage() {
-    echo "Usage: $0 [--version NAME] [--out-dir DIR] [--cuda-lib /path/to/libnabi_cuda.so]"
-    echo "Build a CPU archive and, with a prebuilt library from the same revision, a CUDA archive."
+    echo "Usage: $0 [--version NAME] [--out-dir DIR] [--cuda-lib /path/to/libnabi_cuda.so] [--qwen4-engine build|/path/to/nabi_qwen4_cuda]"
+    echo "Build a CPU archive and, with prebuilt files from the same revision, a CUDA archive. It gets what is given: libnabi_cuda.so for"
+    echo "Qwen3 and the like, nabi_qwen4_cuda for Qwen4. --qwen4-engine build compiles the latter here for sm_${qwen4_archs// /, sm_};"
+    echo "that needs nvcc 12.8 or newer and the headers of cuBLAS, and no GPU. Set NVCC and QWEN4_CC as for make."
 }
 while (($#)); do
     case $1 in
         --version) version=${2:?missing version}; shift 2 ;;
         --out-dir) out=${2:?missing output directory}; shift 2 ;;
         --cuda-lib) cuda_lib=$(realpath -e -- "${2:?missing CUDA library}"); shift 2 ;;
+        --qwen4-engine)
+            qwen4=${2:?missing Qwen4 engine}
+            [[ $qwen4 == build ]] || qwen4=$(realpath -e -- "$qwen4")
+            shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -30,6 +38,19 @@ if [[ -n $cuda_lib ]]; then
         exit 1
     fi
 fi
+# The same for the Qwen4 engine: one for a single card must not go out, nor one that wants a toolkit or a newer glibc than Ubuntu 22.04 has.
+check_qwen4() {
+    local needs newest
+    readelf -h "$1" 2>/dev/null | grep 'Machine:.*X86-64' >/dev/null && grep -aF "NABI_QWEN4_ARCHS=$qwen4_archs" "$1" >/dev/null ||
+        { echo "Expected a Linux x86-64 nabi_qwen4_cuda built with QWEN4_ARCH='$qwen4_archs'." >&2; exit 1; }
+    needs=$(readelf -dW "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+    if grep -Ev '^(libz|libstdc\+\+|libm|libgcc_s|libc|libdl|libpthread|librt|ld-linux-x86-64)\.so' <<<"$needs" >&2; then
+        echo "nabi_qwen4_cuda must not need the libraries above." >&2; exit 1
+    fi
+    newest=$(readelf -VW "$1" | grep -o 'GLIBC_2\.[0-9]*' | sort -Vu | tail -n 1)
+    [[ $(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -n 1) == GLIBC_2.35 ]] || { echo "nabi_qwen4_cuda needs $newest; the limit is GLIBC_2.35." >&2; exit 1; }
+}
+[[ -z $qwen4 || $qwen4 == build ]] || check_qwen4 "$qwen4"
 mkdir -p -- "$out"
 out=$(cd -- "$out" && pwd)
 cd "$root"
@@ -56,6 +77,13 @@ local_libs=("-L$build" "-Wl,-rpath,\$ORIGIN")
 "${cc[@]}" -D_POSIX_C_SOURCE=200809L -DNABI_CLI_TOK -fopenmp src/nabi_{cli,tok}.c "${local_libs[@]}" \
     -lnabi_run -lnabi_block -ldl -lz -lm -o "$build/nabi"
 
+if [[ $qwen4 == build ]]; then
+    mkdir "$work/qwen4"
+    make -B qwen4-cuda BUILD="$work/qwen4" QWEN4_ARCH="$qwen4_archs"
+    qwen4="$work/qwen4/nabi_qwen4_cuda"
+    check_qwen4 "$qwen4"
+fi
+
 install -m 755 bin/nabi "$stage/bin/"
 install -m 755 scripts/install.sh "$stage/"
 install -m 644 LICENSE README.md "$stage/"
@@ -72,8 +100,12 @@ package() {
     local bundle="$work/$name" check="$work/check-$1"
     cp -a "$stage" "$bundle"
     echo "$name" > "$bundle/RELEASE"
-    if [[ $1 == cuda ]]; then
+    if [[ $1 == cuda && -n $cuda_lib ]]; then
         install -m 755 "$cuda_lib" "$bundle/build/libnabi_cuda.so"
+    fi
+    if [[ $1 == cuda && -n $qwen4 ]]; then
+        install -m 755 "$qwen4" "$bundle/build/nabi_qwen4_cuda"
+        install -m 644 tools/qwen4_run.py "$bundle/tools/"
     fi
     (cd "$bundle" && find . -type f -print0 | sort -z | xargs -0 sha256sum > "$work/manifest")
     mv "$work/manifest" "$bundle/SHA256SUMS"
@@ -86,11 +118,16 @@ package() {
     (cd "$check/$name" && sha256sum --strict --quiet -c SHA256SUMS)
     local run=(env -i HOME="$work/home" PATH="$work/check-bin" CUDA_VISIBLE_DEVICES= "$check/$name/bin/nabi")
     (cd "$check" && "${run[@]}" doctor && "${run[@]}" bench --mock)
+    if [[ -f $check/$name/build/nabi_qwen4_cuda ]]; then # starts without a toolkit or a driver
+        [[ $(env -i "$check/$name/build/nabi_qwen4_cuda" --archs) == "$qwen4_archs" ]] || { echo "The packaged Qwen4 engine does not start." >&2; exit 1; }
+    fi
 }
 
 package cpu
-if [[ -n $cuda_lib ]]; then
+if [[ -n $cuda_lib || -n $qwen4 ]]; then
     package cuda
+    [[ -n $cuda_lib ]] || echo "note: the CUDA archive has no libnabi_cuda.so (--cuda-lib), so only Qwen4 runs on the GPU" >&2
+    [[ -n $qwen4 ]] || echo "note: the CUDA archive has no nabi_qwen4_cuda (--qwen4-engine), so Qwen4 does not run" >&2
 fi
 (cd "$work/artifacts" && sha256sum -- *.tar.gz install.sh > SHA256SUMS)
 install -m 644 "$work/artifacts/"*.tar.gz "$work/artifacts/SHA256SUMS" "$out/"
