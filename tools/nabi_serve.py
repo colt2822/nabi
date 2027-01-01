@@ -12,8 +12,10 @@
 
 One worker thread owns the engine and serves requests in order. Up to --max-queue requests wait;
 further ones get 503 with Retry-After. A client that disconnects stops its request at the next
-token, also during the prompt. The KV cache is kept between requests, so a prompt that continues
-the previous conversation token for token only pays for its new part.
+token, also during the prompt. The KV cache is kept between requests: a prompt pays only
+for what follows its longest common beginning with the previous conversation, or with a snapshot of an earlier one.
+usage.prompt_tokens_details.cached_tokens and the nabi_prefix_cache_* metrics say how much that was.
+"cache_prompt": false, as in llama-server, reads the whole prompt again, for measurements.
 
 Output is constrained by tools/nabi_grammar.py for response_format, tools and the llama-server
 extension "grammar" (GBNF). Structure is guaranteed unless max_tokens or an explicit stop string cuts the reply off.
@@ -40,6 +42,10 @@ same token IDs. Both preserve target choices. Requests with a grammar or a penal
 verification. Single-slot chat keeps up to four temporary prompt snapshots on CPU (128-wide heads with
 FP16, Q8 or Q4 KV) and on CUDA with --pro-kv. Explicit vault paths and KV tiering disable automatic snapshots.
 --kv-quant q8 and q4, and --kv-vault-save / --kv-vault-load, work on both backends.
+
+A Qwen4 file (.nabi version 5) runs in build/nabi_qwen4_cuda, one request at a time; see tools/nabi_qwen4.py. --kv pro-q4,
+pro-q8 or fp32 is its KV cache, for other models short for --pro-kv --kv-quant q4 or q8. It decodes a token per pass: the
+drafts of tools/qwen4_run.py --spec need greedy decoding and are not used here.
 
 The /api/chat and /api/generate endpoints stream Ollama NDJSON unless "stream" is false. A name other
 than the loaded model's is a 404; no name means the loaded model. The options temperature, top_p, top_k,
@@ -86,15 +92,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nabi_batch_scheduler as nb  # noqa: E402
 import nabi_format as fmt  # noqa: E402
 import nabi_grammar as ng  # noqa: E402
+import nabi_qwen4 as q4  # noqa: E402
 import nabi_run as nr  # noqa: E402
 import nabi_webui  # noqa: E402
 
 MAX_BODY = 16 << 20
+REUSE = 16  # a shorter common beginning is only the chat template
+THINKERS = ("qwen3", "qwen4")  # chat formats with reasoning and tools
 OLLAMA_VERSION = "0.4.1-nabi"
 PAGE = nr.PAGE_TOKENS
 THINK, END_THINK, CALL, END_CALL = nr.THINK, nr.END_THINK, "<tool_call>", "</tool_call>"
 ENDS = ("<|im_end|>", "<|endoftext|>")
-END_OF_TURN = {"qwen3": "<|im_end|>", "llama3": "<|eot_id|>", "mistral": "</s>"}
+END_OF_TURN = {"qwen3": "<|im_end|>", "qwen4": "<|im_end|>", "llama3": "<|eot_id|>", "mistral": "</s>"}
 
 
 class ApiError(Exception):
@@ -143,9 +152,11 @@ class ChatVault:
         self.directory = None
         self.entries = collections.OrderedDict()
 
+    def find(self, ids):
+        return max((p for p in self.entries if len(p) < len(ids) and tuple(ids[:len(p)]) == p), key=len, default=None)
+
     def restore(self, engine, ids):
-        prefix = max((p for p in self.entries if len(p) < len(ids) and tuple(ids[:len(p)]) == p),
-                     key=len, default=None)
+        prefix = self.find(ids)
         if prefix is None:
             return 0
         path = self.entries[prefix]
@@ -177,6 +188,12 @@ class ChatVault:
     def close(self):
         if self.directory is not None:
             self.directory.cleanup()
+
+
+def common_prefix(a, b):
+    """How many tokens two lists start with in common."""
+    n = min(len(a), len(b))
+    return n if a[:n] == b[:n] else next(i for i in range(n) if a[i] != b[i])
 
 
 class NabiBackend:
@@ -211,6 +228,8 @@ class NabiBackend:
         self.draft = {"proposed": 0, "accepted": 0}
         self.save_at = None
         self.pro_kv = bool(engine.options.pro_kv)
+        self.rewinds = not (self.vault_load or self.vault_save or getattr(engine, "hot_tokens", 0) or getattr(self, "mount", None)
+                            or self.kind == "cpu" and engine.options.kv_hook)
         self.chat_vault = None
         if not (self.vault_load or self.vault_save) and engine.info.head_dim == 128:
             if self.kind == "cpu":
@@ -271,6 +290,12 @@ class NabiBackend:
             if vault_at is not None and vault_at <= len(h):
                 self.save_at = None
             return len(h)
+        keep = self.reusable(ids)
+        if keep:
+            self.copy_prefix(self, keep)
+            if vault_at is not None and vault_at <= keep:
+                self.save_at = None
+            return keep
         self.reset_context()
         self.history, self.seen, self.stats = [], (0, 0), self.engine.stats()
         cached = 0
@@ -289,6 +314,19 @@ class NabiBackend:
                 self.save_at = None
         self.history = list(ids[:cached])
         return cached
+
+    def forget(self):
+        """The next prompt starts from nothing. --kv-vault-load still applies."""
+        if self.history is not None:
+            self.history = []
+
+    def reusable(self, ids):
+        """Tokens at the start of the live history worth rewinding to: the answer was edited, or came back without its
+        reasoning. 0 if that is not possible or a snapshot has more."""
+        if not self.rewinds or not self.history:
+            return 0
+        n = min(common_prefix(self.history, ids), len(ids) - 1)  # the last token is decoded again for its logits
+        return n if n >= REUSE and n >= len(self.chat_vault and self.chat_vault.find(ids) or ()) else 0
 
     def save_prefix(self, history):
         if self.vault_save:
@@ -650,6 +688,90 @@ class CudaBackend(NabiBackend):
         return {"vram": self.vram, "ram": (self.host if shared else 0) + self.stats.host_bytes}
 
 
+class Qwen4Backend(NabiBackend):
+    """build/nabi_qwen4_cuda through nabi_qwen4.Engine, which keeps the conversation and knows what it can reuse. A fed token
+    waits until sample() knows whether its logits are needed."""
+    kind, copies, chat_format, pro_kv, chat_vault, spec, held = "cuda", False, "qwen4", False, None, False, False
+    whole_prompt = True  # feed_batch() takes it
+    SLICE = 16384        # prompt tokens between two looks at `cancelled`
+
+    def __init__(self, engine, tokenizer, model):
+        self.engine, self.tok, self.model = engine, tokenizer, model
+        self.context, self.sampling = engine.info["max_seq"], load_sampler()
+        # Tags of the chat format are text here; what the template alone may write is not.
+        hidden = {i for s, i in tokenizer.special.items() if s.startswith("<|")}
+        names = {**tokenizer.names, **tokenizer.names_special}
+        self.tokens = [None if i in hidden or i not in names else tokenizer.decode_bytes(i) or None for i in range(q4.VOCAB)]
+        self.eos = tuple(tokenizer.special[s] for s in ENDS)
+        self.nothing = (C.c_float * q4.VOCAB)(*[-math.inf] * q4.VOCAB)
+        self.logits = (C.c_float * q4.VOCAB)()
+        self.kv, self.draft = {"hits": 0, "evictions": 0, "prefetches": 0}, {"proposed": 0, "accepted": 0}
+        self.ready, self.host_sampler = collections.deque(), (None, None, None)
+        self.history, self.waiting, self.cuts, self.choice = [], None, (), None
+
+    def call(self, what, *args):
+        try:
+            return what(*args)
+        except q4.EngineError as e:
+            self.history = None
+            raise nr.RunError(str(e)) from None
+
+    def begin(self, ids, cuts=()):
+        """cuts: positions at which a later prompt may leave this one."""
+        if not self.engine.alive():  # one bad request must not end the service
+            self.call(self.engine.start)
+        self.waiting, self.cuts = None, cuts
+        cached = self.call(self.engine.match, ids)
+        self.history = list(ids[:cached])
+        return cached
+
+    def forget(self):
+        if self.engine.alive():
+            self.call(self.engine, "forget")
+
+    def feed_batch(self, tokens, cancelled=None):
+        history = self.history
+        if len(history) + len(tokens) > self.context:
+            return False
+        at, n = 0, len(tokens)
+        while at < n and not (cancelled is not None and cancelled.is_set()):
+            now = min(self.SLICE, n - at)
+            if now > 1 and at + now < n and len(history) + now in self.cuts:
+                now -= 1  # the engine marks positions inside a slice only
+            ids = history + tokens[at:at + now]
+            self.choice = self.call(self.engine.open, ids, [c for c in self.cuts if len(history) < c < len(ids)],
+                                    self.logits if at + now == n else None)["token"]
+            at, history = at + now, ids
+            self.history = history
+        return True
+
+    def feed(self, token, last):
+        if len(self.history) >= self.context:
+            return False
+        self.waiting = token
+        self.history.append(token)
+        return True
+
+    def sample(self, params, constraint):
+        greedy = constraint is None and not params["counts"] and params["sampler"].temperature == 0
+        if self.waiting is not None:
+            token, self.waiting = self.waiting, None
+            self.choice = self.call(self.engine.next, token, None if greedy else self.logits)["token"]
+        return self.choice if greedy else super().sample(params, constraint)
+
+    pick = CudaBackend.pick
+
+    def drop_spec(self):
+        pass
+
+    def memory(self, shared=True):
+        return {"vram": self.engine.info["allocated_bytes"], "ram": 0}
+
+    def pages(self):
+        pages = -(-len(self.history or ()) // PAGE)
+        return pages, pages
+
+
 class MockBackend:
     """Replays a scripted reply through a small byte vocabulary, so that the whole server can be tested
     without a model. script: {last user message: reply}. When a constraint refuses the next scripted
@@ -706,12 +828,16 @@ class MockBackend:
             return reply.removeprefix(f"{THINK}\n") if THINK in reply else f"{END_THINK}\n\n{reply}"
         return reply.split(END_THINK)[-1].lstrip("\n") if prompt.endswith(f"{END_THINK}\n\n") else reply
 
+    def forget(self):
+        self.history = []
+
     def begin(self, ids):
         self.reply = common_encode([(self.answer(ids), True)], self.special, self.encode_text)[::-1]
         if self.history and len(self.history) < len(ids) and ids[:len(self.history)] == self.history:
             return len(self.history)
-        self.history, self.evicted = [], 0
-        return 0
+        keep = min(common_prefix(self.history or [], ids), len(ids) - 1)
+        self.history, self.evicted = self.history[:keep] if keep >= REUSE else [], 0
+        return len(self.history)
 
     def feed(self, token, last):
         if len(self.history) >= self.context:
@@ -821,6 +947,8 @@ def check_messages(messages):
         if role not in ("system", "user", "assistant", "tool"):
             raise ApiError(400, f"unknown role {role!r}", f"{where}.role")
         new = {"role": role, "content": content_text(m.get("content"), f"{where}.content"), "calls": [], "reasoning": None}
+        if role == "tool":
+            new["call_id"] = m.get("tool_call_id")
         if role == "assistant":
             reasoning = m.get("reasoning_content", m.get("reasoning"))
             if not isinstance(reasoning, str):
@@ -829,7 +957,7 @@ def check_messages(messages):
                 new["reasoning"] = reasoning
                 if new["content"].lstrip().startswith(THINK):  # the client sent it twice
                     new["content"] = nr.split_think(new["content"])[1]
-            calls = m.get("tool_calls")
+            calls, new["call_ids"] = m.get("tool_calls"), []
             if calls is not None and not isinstance(calls, list):
                 raise ApiError(400, "tool_calls must be a list", f"{where}.tool_calls")
             for call in calls or []:
@@ -838,6 +966,7 @@ def check_messages(messages):
                     raise ApiError(400, "a tool call needs function.name", f"{where}.tool_calls")
                 a = f.get("arguments", "{}")
                 new["calls"].append((f["name"], a if isinstance(a, str) else dump(a)))
+                new["call_ids"].append(call.get("id"))
         out.append(new)
     return out
 
@@ -867,9 +996,21 @@ def render_simple(messages, tools, chat_format):
     return out
 
 
+def render_qwen4(messages, tools, effort):
+    for i, m in enumerate(messages):
+        for k, (name, arguments) in enumerate(m["calls"]):
+            try:
+                if not isinstance(json.loads(arguments.strip() or "{}"), dict):
+                    raise ValueError
+            except ValueError:
+                raise ApiError(400, f"the arguments of {name!r} must be a JSON object", f"messages[{i}].tool_calls[{k}]") from None
+            m["calls"][k] = name, arguments.strip() or "{}"
+    return q4.render(messages, tools, effort)
+
+
 def render_chat(messages, tools, thinking, chat_format="qwen3"):
     """The chat template as [(text, trusted)]. thinking is Qwen3's: None leaves it to the model, True opens
-    <think>, False writes an empty one."""
+    <think>, False writes an empty one. Qwen4 has an effort instead, see render_qwen4()."""
     if chat_format != "qwen3":
         return render_simple(messages, tools, chat_format)
     out = []
@@ -946,7 +1087,9 @@ class Splitter:
     """Feeds on pieces of text and returns events: ("reasoning", text), ("content", text) and
     ("tool", name, arguments). No piece of a tag or stop string ever leaks out."""
 
-    def __init__(self, mode="start", tools=False, stop=(), json_reply=False, drop_blank=False):
+    def __init__(self, mode="start", tools=False, stop=(), json_reply=False, drop_blank=False, parse=None):
+        """parse: reads a call after <tool_call>, as nabi_qwen4.CallParser; None: Qwen3's JSON."""
+        self.parse = parse or self.parse_json
         self.json_reply, self.drop_blank = json_reply, drop_blank  # drop_blank: a space at the very start
         self.mode, self.tools, self.stop = mode, tools, tuple(stop)
         self.buf, self.stopped = "", False
@@ -1037,21 +1180,26 @@ class Splitter:
         return False
 
     def in_call(self, out, final):
-        if END_CALL in self.buf:  # may also occur inside an argument
-            text = self.buf.lstrip()
-            try:
-                call, end = json.JSONDecoder().raw_decode(text)
-                rest = text[end:].lstrip()
-                if rest.startswith(END_CALL) and isinstance(call["name"], str):
-                    out.append(("tool", call["name"], dump(call.get("arguments", {}))))
-                    self.mode, self.buf = "gap", rest[len(END_CALL):]
-                    return True
-            except (ValueError, KeyError, TypeError):
-                pass
+        if END_CALL in self.buf and (call := self.parse(self.buf)):  # may also occur inside an argument
+            out.append(("tool", *call[:2]))
+            self.mode, self.buf = "gap", self.buf[call[2]:]
+            return True
         if final:  # cut off by max_tokens
             out.append(("content", CALL + self.buf))
             self.buf = ""
         return False
+
+    @staticmethod
+    def parse_json(text):
+        at = len(text) - len(text.lstrip())
+        try:
+            call, end = json.JSONDecoder().raw_decode(text, at)
+            end += len(text[end:]) - len(text[end:].lstrip())
+            if text.startswith(END_CALL, end) and isinstance(call["name"], str):
+                return call["name"], dump(call.get("arguments", {})), end + len(END_CALL)
+        except (ValueError, KeyError, TypeError):
+            pass
+        return None
 
 
 # ---- requests -----------------------------------------------------------------------------------------------
@@ -1060,7 +1208,8 @@ class Job:
     def __init__(self, ids, max_new, params, constraint, splitter):
         self.ids, self.max_new, self.params, self.constraint, self.splitter = ids, max_new, params, constraint, splitter
         self.events, self.cancelled, self.arrived = SimpleQueue(), threading.Event(), time.monotonic()
-        self.vault_at = None
+        self.fresh = False  # do not reuse the KV cache
+        self.vault_at, self.cuts = None, None  # where begin() should keep a snapshot
         self.cached = self.generated = 0
         self.begun = self.prefilled = self.latest = None  # times: prompt started, prompt decoded, newest token
         self.priority, self.reason, self.error = 0, None, None  # for --batch-scheduler
@@ -1123,7 +1272,12 @@ class Requests:
         params = {"sampler": sampler, "counts": {},
                   "presence_penalty": number(body, "presence_penalty", 0, -2, 2),
                   "frequency_penalty": number(body, "frequency_penalty", 0, -2, 2)}
-        return Job(ids, min(limit, room), params, constraint, splitter)
+        cache = body.get("cache_prompt")
+        if cache is not None and not isinstance(cache, bool):
+            raise ApiError(400, "cache_prompt must be a boolean", "cache_prompt")
+        job = Job(ids, min(limit, room), params, constraint, splitter)
+        job.fresh = cache is False
+        return job
 
     @staticmethod
     def stops(body):
@@ -1213,13 +1367,15 @@ class Requests:
         if not isinstance(kwargs, dict):
             raise ApiError(400, "chat_template_kwargs must be an object", "chat_template_kwargs")
         wish = kwargs.get("enable_thinking", body.get("enable_thinking"))
-        thinking = bool(wish) if wish is not None else body.get("reasoning_effort") != "none" and self.defaults["thinking"]
+        thinking = bool(wish) if wish is not None else body.get("reasoning_effort") not in ("none", "off") and self.defaults["thinking"]
         chat_format = self.backend.chat_format
-        thinking = thinking and chat_format == "qwen3"
+        thinking = thinking and chat_format in THINKERS
+        new = chat_format == "qwen4"
+        to_gbnf = q4.tools_to_gbnf if new else ng.tools_to_gbnf
 
         phases = []
         if callable_ and (must or text):
-            calls, more = ng.tools_to_gbnf(callable_, parallel)
+            calls, more = to_gbnf(callable_, parallel)
             relaxed = relaxed + more
             if text:  # an answer in the wanted format or tool calls
                 text = "root ::= c-root | f-root\n" + ng.prefix_rules(calls, "c-") + ng.prefix_rules(text, "f-")
@@ -1228,7 +1384,7 @@ class Requests:
         if text:
             phases = [("grammar", self.grammar(text), None)]
         elif callable_:
-            calls, more = ng.tools_to_gbnf(callable_, opened=True)
+            calls, more = to_gbnf(callable_, opened=True)
             relaxed = relaxed + more
             phases = [("free", CALL.encode(), 1, True), ("grammar", self.grammar(calls), 0 if parallel else None)]
         if phases and thinking:
@@ -1237,19 +1393,38 @@ class Requests:
         constraint = ng.Constraint(self.vocab, phases) if phases else None
 
         # Without a constraint the model opens <think> itself, as the official template has it.
-        opened = thinking and bool(phases)
-        ids = self.backend.encode(render_chat(messages, shown, None if thinking and not opened else opened, chat_format))
+        opened = thinking and (new or bool(phases))  # Qwen4's template always opens it
+        if new:
+            text_ = render_qwen4(messages, shown, self.effort(body, thinking))
+        else:
+            text_ = render_chat(messages, shown, None if thinking and not opened else opened, chat_format)
+        ids = self.backend.encode(text_)
         json_reply = bool(text and not must and not body.get("grammar"))
         splitter = Splitter("think" if opened else "start", bool(callable_), self.stops(body), json_reply,
-                            drop_blank=chat_format == "mistral")
+                            drop_blank=chat_format == "mistral", parse=q4.CallParser(callable_) if new else None)
         job = self.job(body, ids, constraint, splitter)
-        if getattr(self.backend, "chat_vault", None):
+        if new:
+            # Where later prompts may differ: after the system messages, and after the last complete message.
+            end = self.backend.tok.special[END_OF_TURN[chat_format]]
+            ends = [i + 1 for i, t in enumerate(ids) if t == end]
+            system = next((i for i, m in enumerate(messages) if m["role"] != "system"), len(messages))
+            job.cuts = sorted({ends[min(system, len(ends) - 1)], ends[-1]})
+        if getattr(self.backend, "chat_vault", None) and not job.fresh:
             # Prior assistant turns omit the thinking preamble. Snapshot through
             # the last complete message, leaving at least one token for logits.
             end = self.backend.tok.special.get(END_OF_TURN[chat_format])
             job.vault_at = next((i + 1 for i in range(len(ids) - 2, -1, -1) if ids[i] == end),
                                 len(ids) - 1 or None)
         return job, relaxed
+
+    @staticmethod
+    def effort(body, thinking):
+        """Qwen4's reasoning effort. OpenAI's other names get the nearest one."""
+        wish = body.get("reasoning_effort")
+        if wish is not None and wish not in q4.EFFORTS:
+            raise ApiError(400, f"reasoning_effort must be one of {', '.join(q4.EFFORTS)}", "reasoning_effort")
+        effort = q4.EFFORTS.get(wish, "high")
+        return "off" if not thinking else "high" if effort == "off" else effort
 
     # Ollama's bodies, translated into those above
 
@@ -1273,9 +1448,11 @@ class Requests:
         if think is not None:
             if not isinstance(think, bool) and think not in ("low", "medium", "high", "max"):
                 raise ApiError(400, "think must be a boolean or one of low, medium, high, max", "think")
-            if think and self.backend.chat_format != "qwen3":
+            if think and self.backend.chat_format not in THINKERS:
                 raise ApiError(400, f"{self.backend.model!r} does not support thinking", "think")
             out["enable_thinking"] = bool(think)
+            if isinstance(think, str) and self.backend.chat_format == "qwen4":
+                out["reasoning_effort"] = think
         wanted = body.get("format")
         if wanted == "json":
             out["response_format"] = {"type": "json_object"}
@@ -1337,7 +1514,8 @@ class GpuProbe:
     FIELDS = ("uuid", "name", "utilization.gpu", "memory.used", "memory.total", "power.draw", "temperature.gpu")
     NAMES = ("utilization_percent", "memory_used_mib", "memory_total_mib", "power_watts", "temperature_c")
 
-    def __init__(self):
+    def __init__(self, pid=os.getpid):
+        self.pid = pid  # of the process that has the GPU
         self.program, self.lock = shutil.which("nvidia-smi"), threading.Lock()
         self.latest, self.asked, self.busy = [], -math.inf, False
 
@@ -1353,7 +1531,7 @@ class GpuProbe:
 
     def read(self):
         gpus = [row for row in self.query("--query-gpu=" + ",".join(self.FIELDS)) if len(row) == len(self.FIELDS)]
-        mine = {row[1] for row in self.query("--query-compute-apps=pid,gpu_uuid") if row[0] == str(os.getpid())}
+        mine = {row[1] for row in self.query("--query-compute-apps=pid,gpu_uuid") if row[0] == str(self.pid())}
         if not mine and len(gpus) > 1:
             return []  # as in a container, which hides the process ids: do not guess which one it is
 
@@ -1417,6 +1595,7 @@ class Metrics:
         self.prompt = self.cached = self.generated = 0
         self.ttft, self.restores = Timings(), Timings()
         self.vault_lookups = 0
+        self.prefixes = collections.Counter()  # lookups, hits, tokens, prompt
         self.stamps = collections.deque(maxlen=64)  # new tokens of the current or latest request
 
     def count(self, outcome):
@@ -1426,6 +1605,11 @@ class Metrics:
     def first_token(self, seconds):
         with self.lock:
             self.ttft.add(seconds)
+
+    def prefix_lookup(self, cached, prompt):
+        """A prompt has started, and its first `cached` tokens are in the KV cache."""
+        with self.lock:
+            self.prefixes.update(lookups=1, hits=int(cached > 0), tokens=cached, prompt=prompt)
 
     def pro_kv_lookup(self, cached, seconds):
         """Count every attempted lookup, but time only successful, nonempty restores."""
@@ -1454,6 +1638,11 @@ class Metrics:
                 "pro_kv": {"enabled": getattr(b, "pro_kv", False), "lookups": self.vault_lookups,
                            "hits": self.restores.count, "hit_rate": self.restores.count / max(1, self.vault_lookups),
                            "restore_seconds": self.restores.snapshot()},
+                "prefix_cache": {"lookups": self.prefixes["lookups"], "hits": self.prefixes["hits"],
+                                 "misses": self.prefixes["lookups"] - self.prefixes["hits"],
+                                 "hit_rate": self.prefixes["hits"] / max(1, self.prefixes["lookups"]),
+                                 "tokens_reused": self.prefixes["tokens"],
+                                 "token_hit_rate": self.prefixes["tokens"] / max(1, self.prefixes["prompt"])},
                 "requests": {k: self.requests[k] for k in ("completed", "cancelled", "failed", "rejected")},
                 "tokens": {"prompt": self.prompt, "prompt_cached": self.cached, "generated": self.generated},
                 "queue": {"depth": depth, "limit": s.limit, "active": active},
@@ -1462,7 +1651,7 @@ class Metrics:
                 "kv_tokens": kv_tokens(b, pages),
                 "draft_tokens": dict(getattr(b, "draft", {"proposed": 0, "accepted": 0})),
                 "defaults": {"temperature": defaults["temperature"],
-                             "thinking": defaults["thinking"] if b.chat_format == "qwen3" else None},
+                             "thinking": defaults["thinking"] if b.chat_format in THINKERS else None},
                 "backend": b.kind, "model": b.model, "uptime_seconds": time.time() - self.started,
                 **({"batch": batch} if batch else {}),
                 **({"gpu": gpus} if gpus else {}),
@@ -1482,6 +1671,12 @@ METRIC_HELP = [
     ("kv_page_evictions_total", "counter", "Pages moved out of the KV budget"),
     ("kv_page_prefetches_total", "counter", "Pages brought back"),
     ("kv_pages", "gauge", "Pages of the current sequence"),
+    ("prefix_cache_lookups_total", "counter", "Prompts compared with the KV cache of earlier requests"),
+    ("prefix_cache_hits_total", "counter", "Prompts of which some tokens were reused"),
+    ("prefix_cache_misses_total", "counter", "Prompts read from their first token"),
+    ("prefix_cache_tokens_reused_total", "counter", "Prompt tokens that were not read again"),
+    ("prefix_cache_hit_rate", "gauge", "Fraction of prompts that hit"),
+    ("prefix_cache_token_hit_rate", "gauge", "Fraction of prompt tokens that were reused"),
     ("pro_kv_lookups_total", "counter", "PRO-KV vault lookups, including misses and rejected loads"),
     ("pro_kv_hits_total", "counter", "PRO-KV vault lookups that restored one or more tokens"),
     ("pro_kv_hit_rate", "gauge", "Fraction of PRO-KV vault lookups that hit"),
@@ -1512,6 +1707,8 @@ def prometheus(m):
         "memory_bytes": {f'{{kind="{k}"}}': v for k, v in m["memory_bytes"].items()},
         **{f"kv_page_{k}_total": {"": m["kv_pages"][k]} for k in ("hits", "evictions", "prefetches")},
         "kv_pages": {f'{{state="{k}"}}': m["kv_pages"][k] for k in ("written", "resident")},
+        **{f"prefix_cache_{k}_total": {"": m["prefix_cache"][k]} for k in ("lookups", "hits", "misses", "tokens_reused")},
+        **{f"prefix_cache_{k}": {"": m["prefix_cache"][k]} for k in ("hit_rate", "token_hit_rate")},
         "pro_kv_lookups_total": {"": m["pro_kv"]["lookups"]},
         "pro_kv_hits_total": {"": m["pro_kv"]["hits"]},
         "pro_kv_hit_rate": {"": m["pro_kv"]["hit_rate"]},
@@ -1555,11 +1752,17 @@ class Decoding:
             options["vault_at"] = job.vault_at
         if getattr(b, "pro_kv", False):
             options["on_restore"] = m.pro_kv_lookup
+        if job.cuts is not None:
+            options["cuts"] = job.cuts
+        if job.fresh:
+            b.forget()
         job.cached = b.begin(job.ids, **options)
+        if not job.fresh:
+            m.prefix_lookup(job.cached, len(job.ids))
         with m.lock:
             m.cached += job.cached
             m.prompt += job.cached
-        if getattr(b, "kind", None) == "cpu" and job.cached < len(job.ids):
+        if (getattr(b, "kind", None) == "cpu" or getattr(b, "whole_prompt", False)) and job.cached < len(job.ids):
             fits = b.feed_batch(job.ids[job.cached:], job.cancelled)
             # Earlier batches remain cached even if the next batch does not fit.
             with m.lock:
@@ -1746,7 +1949,7 @@ class SlotEngine(nb.Backend):
     def prefill(self, request, ids, source, matched):
         job = request.prompt
         held = source.backend.history if source else None
-        n = matched if held and held[:matched] == job.ids[:matched] else 0
+        n = matched if held and not job.fresh and held[:matched] == job.ids[:matched] else 0
         slot, n = self.choose(source, n)
         b = slot.backend
         self.free.remove(slot)
@@ -2231,8 +2434,8 @@ class Handler(BaseHTTPRequestHandler):
         """(fields of the /api/tags entry, model_info of /api/show)"""
         b, started = self.server.backend, self.server.metrics.started
         about = getattr(b, "about", {})
-        family = {"qwen3": "qwen3", "llama3": "llama", "mistral": "llama"}.get(b.chat_format, "nabi")
-        if about.get("shape", {}).get("expert_count"):
+        family = {"qwen3": "qwen3", "qwen4": "qwen4moe", "llama3": "llama", "mistral": "llama"}.get(b.chat_format, "nabi")
+        if about.get("shape", {}).get("expert_count") and family == "qwen3":
             family = "qwen3moe"
         size, modified, count = about.get("size", 0), about.get("modified", started), about.get("parameters", 0)
         entry = {"modified_at": rfc3339(modified), "size": size,
@@ -2266,8 +2469,8 @@ class Handler(BaseHTTPRequestHandler):
             "parameters": "\n".join(f"{k:<30} {v}" for k, v in values),
             "template": "{{ .Prompt }}",  # the server applies the model's own chat template
             "details": entry["details"], "model_info": info, "modified_at": entry["modified_at"],
-            **({"thinking": {"values": [False, True], "default": d["thinking"]}} if b.chat_format == "qwen3" else {}),
-            "capabilities": ["completion", *(("tools", "thinking") if b.chat_format == "qwen3" else ())]})
+            **({"thinking": {"values": [False, True], "default": d["thinking"]}} if b.chat_format in THINKERS else {}),
+            "capabilities": ["completion", *(("tools", "thinking") if b.chat_format in THINKERS else ())]})
 
     def ollama_chat(self, _):
         self.ollama_answer(self.server.requests.ollama_chat,
@@ -2358,16 +2561,17 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 128
 
     def __init__(self, backend, host="127.0.0.1", port=0, max_queue=16, api_key=None, cors=(), verbose=False,
-                 temperature=nr.QWEN3_THINKING["temperature"], top_p=nr.QWEN3_THINKING["top_p"],
-                 top_k=nr.QWEN3_THINKING["top_k"], max_tokens=0, thinking=True, ttft_ms=250):
+                 temperature=None, top_p=None, top_k=None, max_tokens=0, thinking=True, ttft_ms=250):
         check_listener(host, port, api_key)
         if host == "localhost":  # bind to loopback independently of host name resolution
             host = "127.0.0.1"
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         self.backend, self.api_key, self.cors, self.verbose = backend, api_key, set(cors), verbose
-        self.gpu = GpuProbe() if backend.kind == "cuda" else None
-        self.requests = Requests(backend, dict(nr.QWEN3_THINKING, temperature=temperature, top_p=top_p, top_k=top_k,
-                                               max_tokens=max_tokens, thinking=thinking))
+        engine = getattr(backend, "engine", None)
+        self.gpu = None if backend.kind != "cuda" else GpuProbe(lambda: engine.p.pid) if isinstance(engine, q4.Engine) else GpuProbe()
+        given = {k: v for k, v in dict(temperature=temperature, top_p=top_p, top_k=top_k).items() if v is not None}
+        recommended = q4.SAMPLING if backend.chat_format == "qwen4" else {}
+        self.requests = Requests(backend, {**nr.QWEN3_THINKING, **recommended, **given, "max_tokens": max_tokens, "thinking": thinking})
         super().__init__((host, port), Handler)
         try:
             self.metrics = Metrics()
@@ -2402,6 +2606,8 @@ def open_backend(a):
     if a.mock:
         script = json.loads(Path(a.mock_script).read_text(encoding="utf-8")) if a.mock_script else None
         return batched(MockBackend(script, a.model_name or "nabi-mock", a.mock_delay_ms / 1e3), a)
+    if q4.is_v5(a.nabi):
+        return open_qwen4(a)
     header = nr.read_header(a.nabi)
     tok = nr.Tokenizer(a.tokenizer or Path(a.nabi).parent)
     limit = min(header.max_positions or nr.BITRIP_MAX_TOKENS, nr.BITRIP_MAX_TOKENS)
@@ -2426,6 +2632,25 @@ def open_backend(a):
         first = NabiBackend(engine(), tok, name, spec=a.spec, vault_load=a.kv_vault_load, vault_save=a.kv_vault_save)
     backend = batched(first, a, engine)
     backend.about = describe(a.nabi, header)
+    return backend
+
+
+def open_qwen4(a):
+    tok = nr.Tokenizer(a.tokenizer or Path(a.nabi).parent)
+    missing = [s for s in (*ENDS, THINK, END_THINK, CALL, END_CALL) if s not in tok.special]
+    if missing:
+        raise nr.RunError(f"the tokenizer is not Qwen4's: it has no {missing[0]}")
+    if a.ctx and not 64 <= a.ctx <= q4.POSITIONS:
+        raise nr.RunError(f"--ctx must be from 64 to {q4.POSITIONS} for Qwen4")
+    try:
+        engine = q4.Engine(a.nabi, a.ngram, a.qwen4_engine, a.kv or "pro-q4", a.ctx)
+    except q4.EngineError as e:
+        raise nr.RunError(str(e)) from None
+    backend = Qwen4Backend(engine, tok, a.model_name or Path(a.nabi).stem)
+    st = os.stat(a.nabi)
+    bits = re.search(r":([\d.]+)bit$", backend.model)
+    backend.about = {"size": st.st_size, "modified": st.st_mtime, "quantization": f"{bits[1]}-bit" if bits else "mixed 2.25/3.25-bit",
+                     "shape": {"block_count": 40, "embedding_length": 2048, "expert_count": 256, "expert_used_count": 8}}
     return backend
 
 
@@ -2494,6 +2719,10 @@ def parse_args(argv=None):
     ap.add_argument("--kv-quant", choices=("fp16", "q8", "q4"), default="fp16",
                     help="KV cache: q8 holds 1.88 times the tokens in the same memory, q4 3.56 "
                          "times, but neither is bit-exact and q4 loses more (default fp16)")
+    ap.add_argument("--kv", choices=q4.KV, help="Qwen4: KV cache, centered with 4 or 8 bits, or FP32 (default pro-q4). Other models: "
+                                                "pro-q4 and pro-q8 stand for --pro-kv --kv-quant q4 and q8")
+    ap.add_argument("--ngram", metavar="FILE", help="Qwen4: the n-gram table (default: the .ngram_q4 file next to --nabi)")
+    ap.add_argument("--qwen4-engine", metavar="PROGRAM", default=str(q4.ENGINE), help="from `make qwen4-cuda` (default %(default)s)")
     ap.add_argument("--draft-model", metavar="FILE", help="small CUDA .nabi model with the same token IDs, up to three guesses per pass")
     ap.add_argument("--spec", action="store_true", help="speculative decoding by prompt lookup: the same replies, "
                                                         "faster where they repeat the conversation")
@@ -2513,19 +2742,32 @@ def parse_args(argv=None):
     ap.add_argument("--ttft-ms", type=int, help="--batch-scheduler: target for the first token, orders the queue (default 250)")
     ap.add_argument("--metrics", action="store_true", help="print the address of /metrics, which is always served")
     ap.add_argument("--model-name", help="id in /v1/models (default: the file's name)")
-    ap.add_argument("--temperature", type=float, default=nr.QWEN3_THINKING["temperature"], help="defaults for requests that do not say")
-    ap.add_argument("--top-p", type=float, default=nr.QWEN3_THINKING["top_p"])
-    ap.add_argument("--top-k", type=int, default=nr.QWEN3_THINKING["top_k"])
+    ap.add_argument("--temperature", type=float, help="defaults for requests that do not say (default: what the model's authors recommend)")
+    ap.add_argument("--top-p", type=float)
+    ap.add_argument("--top-k", type=int)
     ap.add_argument("--max-tokens", type=int, default=0, help="0: up to the end of the context")
     ap.add_argument("--no-think", action="store_true", help="thinking off unless a request asks for it")
     ap.add_argument("--verbose", action="store_true", help="log requests")
     a = ap.parse_args(argv)
+    qwen4 = bool(a.nabi) and q4.is_v5(a.nabi)
+    recommended = q4.SAMPLING if qwen4 else nr.QWEN3_THINKING
+    for k in ("temperature", "top_p", "top_k"):
+        if getattr(a, k) is None:
+            setattr(a, k, recommended[k])
     if not 0 <= a.temperature <= 2 or not 0 <= a.top_p <= 1 or not 0 <= a.top_k <= 1 << 31:
         ap.error("expected --temperature in [0, 2], --top-p in [0, 1] and a nonnegative --top-k up to 2^31")
     if not math.isfinite(a.mock_delay_ms) or a.mock_delay_ms < 0:
         ap.error("--mock-delay-ms must be finite and nonnegative")
     if a.max_queue < 0 or a.ctx < 0 or a.max_tokens < 0 or not 0 < a.kv_budget_mb < math.inf:
         ap.error("--max-queue, --ctx and --max-tokens must not be negative, --kv-budget-mb must be positive")
+    if qwen4:
+        other = ("batch_scheduler", "draft_model", "kv_vault_mount", "kv_vault_load", "kv_vault_save", "bitrip_kv", "hot_tokens", "spec", "pro_kv")
+        if wrong := [k for k in other if getattr(a, k)]:
+            ap.error(f"--{wrong[0].replace('_', '-')} is not available for Qwen4" + ("; use --kv" if wrong[0] == "pro_kv" else ""))
+    elif a.kv == "fp32" or a.kv and a.mock:
+        ap.error("--kv fp32 is only for Qwen4; see --kv-dtype" if not a.mock else "--kv needs a real model")
+    elif a.kv:
+        a.pro_kv, a.kv_quant = True, a.kv.removeprefix("pro-")
     nr.validate_vault_args(ap, a)
     nr.validate_spec_args(ap, a)
     if a.batch_scheduler:

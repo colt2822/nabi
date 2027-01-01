@@ -17,6 +17,12 @@
  *     force FILE FROM GRAPH [K] [OUT] feeds tokens from FROM on, K at a time (default 1). For K > 1, some wrong tokens
  *                                   are taken back. OUT: FP32 logits of the tokens that stay
  *     profile FILE FROM             the same without a graph, timed part by part
+ *     match FILE                    how many tokens of the prompt in FILE `open` would not have to read again
+ *     open FILE LOGITS [CUT ..]     reads a prompt and keeps its state for `next` and for later prompts that start the same way.
+ *                                   Goes on from what it has of this prompt. CUT: positions worth returning to, such as the
+ *                                   end of a message. LOGITS: file for the FP32 logits of the last token, or -
+ *     next ID LOGITS                feeds one token. Both answer with the most likely next token
+ *     forget                        the next `open` reads its whole prompt. So do the commands below
  *     cold                          a 2.25-bit expert of every layer: nabi_225bit_cuda.cuh against the kernel of the engine
  *
  * What runs where:
@@ -35,6 +41,7 @@
 #include "nabi_qwen4_prokv.cuh"
 #include "nabi_225bit_cuda.cuh"
 #include "nabi_block.h"
+#include "nabi_qwen4_session.h"
 #if !defined(NABI_QWEN4_SM61)
 #include "nabi_qwen4_prefill.cuh"
 #define NABI_QWEN4_BULK 1
@@ -1473,7 +1480,7 @@ struct engine {
         const int all = (int)ids.size();
         int k = 0;
 #ifdef NABI_QWEN4_BULK
-        if (bulk.most && !pos && all > WIDE) return prefill_bulk(ids, with_draft);
+        if (bulk.most && all > WIDE) return prefill_bulk(ids, with_draft);
 #endif
         for (int at = 0; at < all; at += k) {
             k = std::min<int>(WIDE, all - at);
@@ -1488,7 +1495,37 @@ struct engine {
         }
         return k;
     }
+
+    /* ---- for nabi_qwen4_session.h ---- */
+    /* Keys and values stay where they are: a later token overwrites its position, as after a rejected draft. What no position
+     * keeps is copied to the host: the DeltaNet states, the history of the convolutions and the ring of index keys, 64 MB. */
+    struct saved { int pos; int32_t before[2]; std::vector<uint8_t> bytes; };
+    template <class F> void each_state(int past, F f) {
+        for (int i = 0; i < 40; i++) {
+            const layer &l = L[i];
+            if (l.full) f(l.tail, Q4_RING * Q4_INDEX_DIM * sizeof(float));
+            else f(l.state, 32 * 128 * 128 * sizeof(float)), f(l.past + (size_t)past * Q4_LINEAR_WIDE, 3 * Q4_LINEAR_WIDE * sizeof(float));
+        }
+        f(ple_in + (size_t)past * Q4_WIDE, PLE_KEEP * Q4_WIDE * sizeof(float));
+    }
+    void save(saved &to) {
+        REQUIRE(!next_kept.late && owed == Q4_OWE_NOTHING, "a state with undecided tokens");
+        size_t size = 0, at = 0;
+        each_state(next_kept.past, [&](const float *, size_t n) { size += n; });
+        to.bytes.resize(size), to.pos = pos, to.before[0] = before[0], to.before[1] = before[1];
+        wait();
+        each_state(next_kept.past, [&](const float *p, size_t n) { CHECK(cudaMemcpy(to.bytes.data() + at, p, n, cudaMemcpyDeviceToHost)), at += n; });
+    }
+    void load(const saved &from) {
+        size_t at = 0;
+        wait();
+        each_state(0, [&](float *p, size_t n) { CHECK(cudaMemcpy(p, from.bytes.data() + at, n, cudaMemcpyHostToDevice)), at += n; });
+        next_kept = {0, 0}, owed = Q4_OWE_NOTHING;
+        pos = from.pos, before[0] = from.before[0], before[1] = from.before[1];
+    }
+    void feed(const int32_t *ids, size_t n) { prefill(std::vector<int32_t>(ids, ids + n), false); }
 };
+static_assert((int)qwen4_session<engine>::FIRST_MARK == (int)Q4_CALIB, "a mark must not come before the keys are centered");
 
 /* ---- commands --------------------------------------------------------------------------------------------------- */
 
@@ -1757,6 +1794,18 @@ static void cold_check(engine &E) {
     printf("{\"cold_experts\": %ld, \"words\": %ld, \"mismatches\": %ld}\n", experts, words, wrong);
 }
 
+/* The answer to `open` and `next`. */
+static void answer(engine &E, size_t cached, size_t fed, double seconds, const std::string &out) {
+    static std::vector<float> v;
+    if (out != "-") {
+        v.resize(E.vocab);
+        CHECK(cudaMemcpy(v.data(), E.logits, v.size() * 4, cudaMemcpyDeviceToHost));
+        FILE *f = fopen(out.c_str(), "wb");
+        REQUIRE(f && fwrite(v.data(), 4, v.size(), f) == v.size() && !fclose(f), "%s: cannot write", out.c_str());
+    }
+    printf("{\"token\": %d, \"cached\": %zu, \"fed\": %zu, \"seconds\": %.6f}\n", E.h_token[0], cached, fed, seconds);
+}
+
 int main(int argc, char **argv) {
     const char *model = nullptr, *table = nullptr, *rows = nullptr;
     int max_seq = 0, keep = 0, one_launch = 1, chunk = -1;
@@ -1837,11 +1886,32 @@ int main(int argc, char **argv) {
     fflush(stdout);
     char *line = nullptr;
     size_t cap = 0;
+    qwen4_session<engine> session;
     while (getline(&line, &cap, stdin) > 0) {
         std::istringstream in(line);
         std::string what, file, out;
         in >> what;
-        if (what == "gen" || what == "bench") { /* bench: does not stop at the end of the text */
+        if (what == "forget") session.forget(), printf("{\"cached\": 0}\n");
+        else if (what == "match") {
+            REQUIRE(in >> file, "match FILE");
+            printf("{\"cached\": %zu}\n", session.match(read_ids(file)).from);
+        } else if (what == "open") {
+            REQUIRE(in >> file >> out, "open FILE LOGITS [CUT ..]");
+            const std::vector<int32_t> ids = read_ids(file);
+            REQUIRE(ids.size() <= (size_t)max_seq, "the context is full: --max-seq %d", max_seq);
+            std::vector<size_t> cuts;
+            for (size_t cut; in >> cut;) cuts.push_back(cut);
+            const double from = now();
+            const size_t cached = session.open(E, ids, cuts);
+            answer(E, cached, ids.size(), now() - from, out);
+        } else if (what == "next") {
+            int32_t id;
+            REQUIRE(in >> id >> out && !session.fed.empty(), "next ID LOGITS, after open");
+            const double from = now();
+            E.pass(&id, 1, engine::LAST, true, true), E.wait();
+            session.fed.push_back(id);
+            answer(E, session.fed.size() - 1, session.fed.size(), now() - from, out);
+        } else if (session.forget(), what == "gen" || what == "bench") { /* bench: does not stop at the end of the text */
             int n, graph, mtp;
             REQUIRE(in >> n >> graph >> mtp >> file && n > 0 && mtp >= 0 && mtp < SPEC_MODES, "gen N GRAPH SPEC FILE");
             generate(E, n, graph, mtp, read_ids(file), what == "bench");

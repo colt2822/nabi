@@ -78,16 +78,25 @@ class VaultHttp(http.Http):
         self.stats(0, 0)
         first = self.post("/v1/chat/completions", body)["choices"]
         self.stats(1, 0)
+        # Without a prompt in between, the live KV cache would do and the vault would not be asked.
+        between = lambda: self.post("/v1/completions", {"prompt": [41], "max_tokens": 1})
+        self.assertEqual(self.post("/v1/chat/completions", body)["choices"], first)
+        self.stats(1, 0)
+        cached = self.get("/metrics?format=json")["tokens"]["prompt_cached"]
+        self.assertEqual(cached, len(job.ids) - 1)
+        between()
         hit = self.post("/v1/chat/completions", body)["choices"]
         self.assertEqual(first, hit)
         latency = self.stats(2, 1)
-        self.assertEqual(self.get("/metrics?format=json")["tokens"]["prompt_cached"], job.vault_at)
+        self.assertEqual(self.get("/metrics?format=json")["tokens"]["prompt_cached"], cached + job.vault_at)
         metrics = self.call("GET", "/metrics")[1]
         self.assertIn("nabi_pro_kv_hit_rate 0.5\n", metrics)
         self.assertIn("nabi_pro_kv_restore_seconds_count 1\n", metrics)
         next(iter(b.chat_vault.entries.values())).write_bytes(b"damaged")
+        between()
         self.assertEqual(self.post("/v1/chat/completions", body)["choices"], first)
         self.assertEqual(self.stats(3, 1), latency)
+        between()
         self.assertEqual(self.post("/v1/chat/completions", body)["choices"], first)
         self.stats(4, 2)
 
@@ -137,6 +146,7 @@ class CudaVaultHttp(VaultHttp):
         body = {"messages": [{"role": "user", "content": "Draft and target share this prefix."}], "max_tokens": 8}
         first = self.post("/v1/chat/completions", body)["choices"]
         self.stats(1, 0)
+        self.post("/v1/completions", {"prompt": [41], "max_tokens": 1})
         self.assertEqual(self.post("/v1/chat/completions", body)["choices"], first)
         self.stats(2, 1)
 

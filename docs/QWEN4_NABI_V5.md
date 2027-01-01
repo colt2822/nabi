@@ -3,7 +3,8 @@
 The NaBi Qwen4 models ([2.9 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit), [2.25 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit))
 are text-only conversions of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8).
 They have a separate CUDA executable, `build/nabi_qwen4_cuda`, and a Python launcher, `tools/qwen4_run.py`.
-Use these for v5. The general-purpose CLI, inspector, web server and CPU binary release handle earlier formats.
+`bin/nabi run`, `bin/nabi serve` and `tools/nabi_serve.py` use the same executable, see [Serving](#serving). `tools/nabi_run.py`, the
+inspector, `build/nabi` and the CPU binary release handle earlier formats only.
 
 ## Build and run
 
@@ -32,7 +33,7 @@ python3 tools/qwen4_run.py chat "${ENGINE[@]}" --tokenizer models/qwen4/tokenize
   --spec hybrid --tokens 128 --prompt "What is the capital of France?"
 ```
 
-The default GPU is 0. To select another, set `CUDA_VISIBLE_DEVICES` before running Python.
+The default GPU is 0. To select another, set `CUDA_VISIBLE_DEVICES` before running Python, or pass `--device N`.
 Use the same tokenizer and both weight files from one revision. Allow about 26 GB of disk
 space and enough host RAM for the 10.56 GB sidecar, the token embeddings and the OS.
 At 512K the measured peak on an RTX 4090 was 18,797 MiB (16,912 MiB for the 2.25-bit model), so leave GPU memory headroom. A shorter
@@ -152,7 +153,8 @@ The native executable takes `--prewarm-ngram 1`. It reads the table and token em
 reports the number of resident pages at load time. The OS can reclaim those pages during inference.
 
 The KV and index formats are independent of the sidecar. The default PRO-Q4 cache centers keys on the first 16
-tokens and stores pooled index keys in INT8. The FP32 reference path uses `--kv fp32` and defaults to 8,192 positions.
+tokens and stores pooled index keys in INT8. `--kv pro-q8` stores keys and values with 8 bits instead: 6.27 GB at 512K rather than 3.32 GB,
+21,260 MiB for the whole card with the 2.9-bit model, at the same speed. It solved 145 HumanEval problems, PRO-Q4 145 and 146, which is no difference. The FP32 reference path uses `--kv fp32` and defaults to 8,192 positions.
 Both capacities include prompt and decode.
 
 For `chat` and `probes`, `--spec hybrid` proposes up to three tokens from the draft layer or earlier text and verifies
@@ -162,12 +164,37 @@ them against the greedy decoder. `speed --spec off hybrid` compares those two mo
 ### Prompts in chunks
 
 Builds for `QWEN4_ARCH` 86, 89 and 120, which link cuBLAS, read a prompt of more than 32 tokens in chunks of
-1,024. This needs the PRO-Q4 cache and about 0.7 GB of work space. On an RTX 4090 it reads 64K tokens at about 8,200 tok/s
+1,024. This needs a PRO-KV cache and about 0.7 GB of work space. On an RTX 4090 it reads 64K tokens at about 8,200 tok/s
 and 512K at about 6,600; passes of 32 reach about 1,000. Decoding runs the same kernels as before.
 
 - `--prefill-chunk N` sets the chunk, a multiple of 32 up to 2,048. `--prefill-chunk 0` goes back to passes of 32.
 - `--prefill-math int` computes the dense projections with the INT8 kernels instead of `cublasGemmEx`. It is slower.
+- `--prefill-math full` also keeps what binary16 rounds away in the products. It costs speed, and the logits come no closer to passes of 32.
 
 **The logits after a chunked prompt are not the bits of passes of 32.** Binary16 products and another order of sums change the
 last digits, and INT8 activations, routing and group selection amplify that. Changing the embeddings by 0.01% has an effect
 of the same size. Use `--prefill-chunk 0` where bits must match, for example against a P40, whose build has no chunks.
+
+## Serving
+
+```bash
+make -B qwen4-cuda QWEN4_ARCH=89
+bin/nabi serve qwen4-35b                     # or: python3 tools/nabi_serve.py --nabi MODEL.nabi --kv pro-q4 --ctx 131072
+python3 tools/qwen4_run.py session "${ENGINE[@]}" --ids sample.u32
+```
+
+Run the last command once per card before relying on the server. It continues and rewinds conversations and compares the logits
+with those of the same prompt read afresh: identical bits with passes of 32, its default. **The commands below compile for sm_61 and
+sm_89 and their bookkeeping is tested without a GPU, but this check has not been run on a card yet.**
+
+The server sends the executable `match`, `open` and `next`. Keys and values stay at their positions, so returning to an earlier
+token is free for them. The DeltaNet states exist only for the last token, so the executable copies them to host RAM
+(64 MB each, four at most) after the system messages and after the last complete message of every prompt. A prompt
+that goes on from the last one, edits the last answer, or starts another chat with the same system prompt and tools
+reads only what is new. Returning to an older, different conversation reads it again.
+
+The chat format is that of `encoding_qwen4.py` in the original repository: the reasoning effort in front (`off`, `low`, `high`, `xhigh`;
+OpenAI's `none`, `minimal`, `medium` become `off`, `low`, `high`), reasoning of earlier turns kept if the client sends `reasoning_content`, and
+tool calls as `<function=NAME><parameter=KEY>`. Defaults are temperature 1, top-p 0.95, top-k 20.
+
+Limits: one request at a time, a token per pass without drafts, no `--batch-scheduler` and no KV vault files.

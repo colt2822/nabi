@@ -83,10 +83,28 @@ The launcher defaults to GPU 0 and respects `CUDA_VISIBLE_DEVICES`. The download
 The 10.56 GB n-gram table stays in host memory when enough RAM is available. Reduce `--max-seq`
 to save GPU memory. The limit counts both prompt and output tokens.
 
-You can also download to the NaBi store with `./bin/nabi pull qwen4-35b-a3b-2.9bit`, or `qwen4-35b-a3b` for the
-2.25-bit model, which needs about 1.6 GB less GPU memory. It checks the
-SHA-256 of both weight files and the tokenizer, then prints a command for the standalone
-runner. Use `--dry-run` to preview the download.
+### Qwen4 in `nabi run` and `nabi serve`
+
+After `make -B qwen4-cuda QWEN4_ARCH=89`, the ordinary commands work with Qwen4 too. They need no Python packages
+besides the Hugging Face downloader.
+
+```bash
+./bin/nabi pull qwen4-35b            # the default tag, qwen4-35b:2.9bit; checks the SHA-256 of every file
+./bin/nabi run qwen4-35b "Why is the sky blue?"
+./bin/nabi serve qwen4-35b --kv pro-q8 --ctx 131072
+```
+
+| Name | Experts at 3.25 bits | Download | GPU memory at 512K, PRO-Q4 |
+|---|---:|---:|---:|
+| `qwen4-35b:2.9bit`, `qwen4-35b` | 65% | 25.57 GB | 19.71 GB |
+| `qwen4-35b:2.25bit` | 25% | 23.96 GB | 17.73 GB |
+| `qwen4-35b:3.25bit` | 100% | reserved, not made yet | |
+
+The names of v0.4, `qwen4-35b-a3b` (2.25 bits) and `qwen4-35b-a3b-2.9bit`, still work and use the same folders.
+`--kv pro-q8` stores keys and values with 8 bits and takes 2.4 GiB more at 512K; on HumanEval it scored like PRO-Q4 (145 and 146 of 164).
+Without `--ctx` the launcher takes the longest context that fits the card.
+
+**The server decodes one token per pass.** The hybrid drafts above need greedy decoding and are only in `tools/qwen4_run.py`.
 
 ## Qwen3 on CPU and CUDA
 
@@ -309,8 +327,12 @@ console.log(reply.choices[0].message.content);
 ```
 
 - **Thinking** is on by default and arrives as `reasoning_content`. Turn it off with `--no-think`, or per request with `"reasoning_effort": "none"`.
-- **Sampling** defaults to Qwen3's thinking settings: temperature 0.6, top-p 0.95, top-k 20. `min_p` is not supported and must be 0.
-- **Tools and JSON Schema** (`tools`, `response_format`) are enforced by a grammar while decoding.
+- **Sampling** defaults to Qwen3's thinking settings: temperature 0.6, top-p 0.95, top-k 20, and for Qwen4 to temperature 1. `min_p` is not supported and must be 0.
+- **Tools and JSON Schema** (`tools`, `tool_choice`, `response_format` with `json_object` or `json_schema`) are enforced by a grammar
+  while decoding, for Qwen3 and Qwen4. Qwen4 gets its own format, `<function=..><parameter=..>`; clients see OpenAI's `tool_calls` either way.
+- **Prefix cache:** a prompt pays only for what follows its longest common beginning with the last conversation, also after an edit
+  or when the client leaves out earlier reasoning. `cached_tokens` in `usage`, `nabi_prefix_cache_*` in `/metrics` and a tile on the chat page show it.
+  Send `"cache_prompt": false` to measure a cold prompt.
 - **Network access** defaults to loopback. A bind outside `127.0.0.1`, `localhost` or `::1` requires
   `NABI_API_KEY` or `--api-key`. When set, send `Authorization: Bearer <key>` for `/v1/*`, `/api/*` and
   `/metrics`, even on loopback. The static page and `/health` stay public. Use HTTPS at a reverse proxy
@@ -497,7 +519,7 @@ python3 tools/nabi_run.py --nabi model.nabi --chat --prompt 'Why is the sky blue
   the RoPE scaling of Llama 3.1 and later, and sliding windows.
 - The chat formats are those of Qwen3 (`<|im_start|>`), Llama 3 (`<|start_header_id|>`) and Mistral 7B v0.3 (`[INST]`). A tokenizer of
   another kind is refused, including the "tekken" files of newer Mistral models; give `--prompt` token ids, such as `1,2,3`, instead.
-- Tools, JSON-schema tool calls and thinking in `tools/nabi_serve.py` are for Qwen3's chat format only.
+- Tools, JSON-schema tool calls and thinking in `tools/nabi_serve.py` are for the chat formats of Qwen3 and Qwen4 only.
 - The GPU engine needs a `head_dim` of 128.
 
 ## Build release archives
@@ -528,6 +550,8 @@ NumPy enables the Qwen4 launcher and sidecar tests. The operation tests also use
 a Transformers release with Qwen4-MoE support. To compare with the GPU kernels on an RTX 4090,
 run `NABI_GPU=0 NVCC=nvcc NABI_Q4_ARCH=sm_89 make test_nabi_qwen4_ops.run`.
 
+`.github/workflows/ci.yml` runs `make test` on every push and pull request. It has no GPU.
+
 ## Layout
 
 | Path | Content |
@@ -535,7 +559,9 @@ run `NABI_GPU=0 NVCC=nvcc NABI_Q4_ARCH=sm_89 make test_nabi_qwen4_ops.run`.
 | `src/`, `include/` | CPU engine, CUDA engine, tokenizer, KV cache, command-line program |
 | `tools/nabi_run.py` | Run one prompt |
 | `tools/qwen4_run.py`, `src/nabi_qwen4_cuda.cu` | Standalone [Qwen4 v5](docs/QWEN4_NABI_V5.md) text runner and benchmarks |
-| `bin/nabi`, `tools/nabi_ux.py` | Model management, chat, serving and benchmarks |
+| `bin/nabi`, `tools/nabi_ux.py` | Chat, serving and benchmarks |
+| `tools/nabi_pull.py` | Model names and tags, download, verification |
+| `tools/nabi_qwen4.py`, `src/nabi_qwen4_session.h` | Qwen4 behind the server: chat format, tool calls, conversations |
 | `tools/nabi_serve.py`, `tools/nabi_webui.py` | OpenAI and Ollama endpoints, built-in chat page |
 | `tools/nabi_inspect.py` | Check a file, or plan memory for a model |
 | `tools/nabi_gain.py` | Print local VRAM, speed, and RunPod downgrade savings (zero telemetry) |

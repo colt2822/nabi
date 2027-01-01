@@ -2,7 +2,7 @@
 """nabi: check this machine, download a model, chat with it, serve it and measure it.
 
     nabi doctor                      what this machine can run, and how to fix what is missing
-    nabi pull qwen3-14b              download and verify a model
+    nabi pull qwen3-14b              download and verify a model; Qwen4 has tags: qwen4-35b:2.9bit (default), :2.25bit
     nabi run qwen3-14b               chat; add a prompt for one answer
     nabi serve qwen3-14b             Web UI, OpenAI and Ollama APIs
     nabi bench qwen3-14b             speed, power and file check
@@ -24,66 +24,24 @@ import secrets
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nabi_qwen4 as q4  # noqa: E402
+from nabi_pull import (INCOMPLETE, MODELS, QWEN4_29_FILES, QWEN4_FILES, UxError, canonical, cmd_list, cmd_pull, cmd_rm,  # noqa: E402,F401
+                       folder_name, installed, model_path, models_dir, nabi_file, resolve_model, say, two_lines)
+
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 CLI_BIN, CUDA_LIB = ROOT / "build" / "nabi", ROOT / "build" / "libnabi_cuda.so"
-ALIAS = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")  # one path component that cannot be "..", hidden or an option
-INCOMPLETE = ".pull-incomplete"
-
-# The v5 model and its host table must come from the same conversion.
-QWEN4_FILES = {
-    "qwen4_35b_a3b_25_75.nabi": "8d9c37fd4716c67f332d0aab2a70de21f770521b388b0e9164a84d0b48b7c8c9",
-    "qwen4_35b_a3b_25_75.ngram_q4": "f8b4b4f8b548316576006582dfb7696f9933d46a2984f8eb254989a730acf19c",
-    "tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
-}
-
-# 65% of the routed experts at 3.25 bits instead of 25%. The host table and the tokenizer are the same files.
-QWEN4_29_FILES = {
-    "qwen4_35b_a3b_65_35.nabi": "ddba08fbf246eec58d4dc37988afe92eb98d6ba3877d0a041ee33ebb6e6eee0b",
-    **{name: sha for name, sha in QWEN4_FILES.items() if not name.endswith(".nabi")},
-}
-
-# size_gb: the download. device_gb: GPU memory with the default KV cache.
-# repo None: there is no public file yet, so the model can be listed but not pulled.
-MODELS = {
-    "qwen3-14b": dict(name="Qwen3-14B, 3.25-bit", repo="colt2822/Qwen3-14B-NABI-3.25bit", tokenizer="Qwen/Qwen3-14B",
-                      size="6.63 GB", size_gb=6.63, device_gb=6.01,
-                      sha256="d214e3bee9b9bb15b45fc5aee91988c404d55ce413e49abd0aa5f0d1ea37bff4"),
-    "qwen3-32b": dict(name="Qwen3-32B, 3.25-bit", repo="colt2822/Qwen3-32B-NABI-3.25bit", tokenizer="Qwen/Qwen3-32B",
-                      size="13.94 GB", size_gb=13.94, device_gb=12.83,
-                      sha256="b44af15f7e4e76ca6057eae36c01142e408b68df491d17b418af4b43cbd1cfb2"),
-    "qwen3-30b-a3b": dict(name="Qwen3-30B-A3B, 3.25-bit MoE", repo=None, tokenizer="Qwen/Qwen3-30B-A3B",
-                          size="12.68 GB", size_gb=12.68, device_gb=12.76, sha256=None),
-    "qwen4-35b-a3b": dict(name="Qwen4-35B-A3B, mixed 2.25/3.25-bit MoE", repo="colt2822/Qwen4-35B-A3B-NABI-2.25bit",
-                          size="23.96 GB", size_gb=23.96, device_gb=16.57, v5=QWEN4_FILES),
-    "qwen4-35b-a3b-2.9bit": dict(name="Qwen4-35B-A3B, 65% of experts at 3.25 bits", repo="colt2822/Qwen4-35B-A3B-NABI-2.9bit",
-                                 size="25.57 GB", size_gb=25.57, device_gb=19.71, v5=QWEN4_29_FILES),
-}
+QWEN4_BIN = ROOT / "build" / "nabi_qwen4_cuda"
 
 # Compute capabilities that the default `make cuda-engine` has code for: sm_61 and sm_86 also run on later minor versions.
 DEFAULT_CUDA = ("6.1", "6.2", "8.6", "8.7", "8.9")
-
-
-class UxError(Exception):
-    """A problem and what to do about it. Without fix, problem is the finished text of explain_error()."""
-
-    def __init__(self, problem, fix=None):
-        super().__init__(problem if fix is None else two_lines(problem, fix))
-
-
-def two_lines(problem, fix):
-    return "\n".join(f"{k}: {' '.join(str(v).split())}" for k, v in (("Problem", problem), ("Fix", fix)))
-
-
-def say(*text):
-    print(*text, file=sys.stderr, flush=True)
 
 
 # ---- hardware -------------------------------------------------------------------------------------------
@@ -186,12 +144,17 @@ def cuda_build_command(cap="8.6"):
     return f"make -B cuda-engine NVCCFLAGS='-O3 -gencode arch=compute_{sm},code=sm_{sm}'"
 
 
+def qwen4_build_command(cap="8.9"):
+    sm = cap_number(cap)
+    return f"make -B qwen4-cuda QWEN4_ARCH={61 if sm < 70 else sm}"
+
+
 def doctor_report():
     cpu, gpus = detect_cpu(), detect_gpus()
     gpu = best_gpu(gpus)
     cc = shutil.which(os.environ.get("CC", "cc"))
     project = shlex.quote(str(ROOT))
-    build = {"nabi": CLI_BIN.exists(), "libnabi_cuda": CUDA_LIB.exists(), "compiler": bool(cc)}
+    build = {"nabi": CLI_BIN.exists(), "libnabi_cuda": CUDA_LIB.exists(), "nabi_qwen4_cuda": QWEN4_BIN.exists(), "compiler": bool(cc)}
     fixes = []
     fix = lambda problem, how: fixes.append(dict(problem=problem, fix=how))
     release = (ROOT / "RELEASE").is_file()
@@ -237,7 +200,8 @@ def doctor_report():
         fix("There is an NVIDIA GPU, but nvidia-smi does not work.", "Install or repair the NVIDIA driver, then reboot.")
     models = []
     for alias, m in MODELS.items():
-        on = "gpu" if usable and vram_target(gpu, free=False) >= m["device_gb"] + 0.3 else \
+        on = None if m["device_gb"] is None else \
+             "gpu" if usable and vram_target(gpu, free=False) >= (qwen4_need(m, QWEN4_LEAST) if "v5" in m else m["device_gb"] + 0.3) else \
              "cpu" if "v5" not in m and cpu["ok"] and cpu["ram_total_gb"] >= m["size_gb"] + 4 else None
         models.append(dict(alias=alias, size=m["size"], published=bool(m["repo"]), runs_on=on,
                            recommended=bool(m["repo"] and on and "v5" not in m)))
@@ -266,7 +230,8 @@ def cmd_doctor(a):
     for m in r["models"]:
         what = {"gpu": "fits the GPU", "cpu": "fits in RAM, runs on the CPU", None: "too big for this machine"}[m["runs_on"]]
         if "v5" in MODELS[m["alias"]]:
-            what = "standalone CUDA runner, see docs/QWEN4_NABI_V5.md"
+            what = "needs an NVIDIA GPU with enough memory" if not m["runs_on"] else what if r["build"]["nabi_qwen4_cuda"] else \
+                   f"fits the GPU after: {qwen4_build_command(r['gpu']['compute_cap'])}"
         print(f"  {m['alias']:20} {m['size']:>13}  {what if m['published'] else 'not published yet'}")
     for f in r["fixes"]:
         print("\n" + two_lines(f["problem"], f["fix"]))
@@ -332,235 +297,6 @@ def explain_error(stderr_text, gpu_info=None):
     return two_lines(last, "Run `nabi doctor` to check this machine.")
 
 
-# ---- model store ----------------------------------------------------------------------------------------
-
-def models_dir():
-    return Path(os.environ.get("NABI_HOME") or Path.home() / ".nabi").expanduser().absolute() / "models"
-
-
-def check_alias(alias):
-    """The alias, if it is a plain name. Everything that builds a path in the store goes through here."""
-    if not isinstance(alias, str) or len(alias) > 64 or not ALIAS.fullmatch(alias):
-        raise UxError(f"{alias!r} is not a model name.", "Use a name from `nabi list`: lowercase letters and digits separated by . _ or -.")
-    return alias
-
-
-def model_path(alias):
-    return models_dir() / check_alias(alias)
-
-
-def nabi_file(folder):
-    """The only .nabi file of a folder, or None."""
-    files = sorted(p for p in Path(folder).glob("*.nabi") if p.is_file())
-    if len(files) > 1:
-        raise UxError(f"{folder} has {len(files)} .nabi files.", "Give the path of one of them.")
-    return files[0] if files else None
-
-
-def qwen4_sidecar(path):
-    """The n-gram table next to a v5 file. The 65/35 model uses the table of the 25/75 one, under its name."""
-    same = path.with_suffix(".ngram_q4")
-    tables = sorted(path.parent.glob("*.ngram_q4"))
-    return tables[0] if not same.is_file() and len(tables) == 1 else same
-
-
-def qwen4_command(path):
-    return shlex.join(["python3", "tools/qwen4_run.py", "chat", "--engine", "build/nabi_qwen4_cuda",
-                       "--nabi", str(path), "--ngram", str(qwen4_sidecar(path)),
-                       "--tokenizer", str(path.parent / "tokenizer.json"), "--prewarm-ngram", "--prompt", "Hello"])
-
-
-def cli_model(name, path):
-    with path.open("rb") as f:
-        if f.read(12) == b"NABIBIN1\x05\0\0\0":
-            raise UxError("Qwen4 v5 uses the standalone CUDA runner.",
-                          f"Build it from source as in docs/QWEN4_NABI_V5.md, then run {qwen4_command(path)}")
-    return name, path
-
-
-def resolve_model(what):
-    """(name, path of the .nabi file) of an alias, a file or a folder."""
-    if "/" in what or what.endswith(".nabi") or what in (".", "..") or (
-            what and Path(what).is_dir() and not (models_dir() / what).is_dir()):
-        path = Path(what).expanduser().absolute()
-        found = nabi_file(path) if path.is_dir() else path if path.suffix == ".nabi" and path.is_file() else None
-        if not found:
-            raise UxError(f"There is no .nabi file at {what}.", "Check the path, or give a model name from `nabi list`.")
-        return cli_model(found.stem, found)
-    folder = model_path(what)
-    if (folder / INCOMPLETE).exists():
-        raise UxError(f"The download of {what} is incomplete.", f"Run `nabi pull {what}` to finish verification.")
-    found = nabi_file(folder)
-    if found:
-        return cli_model(what, found)
-    m = MODELS.get(what)
-    if not m:
-        raise UxError(f"There is no model called {what}.", f"Choose one of: {', '.join(k for k in MODELS if MODELS[k]['repo'])}.")
-    if not m["repo"]:
-        raise unpublished(what)
-    raise UxError(f"{what} is not downloaded yet.", f"nabi pull {what} ({m['size']}), or try `nabi run --mock` without a model.")
-
-
-def unpublished(alias):
-    if alias == "qwen3-30b-a3b":
-        return UxError(f"{alias} has no public download yet.",
-                       "Use a local v4 file with `nabi run /path/to/model.nabi` and tokenizer.json beside it.")
-    return UxError(f"{alias} has no public download yet.",
-                   f"Use one of: {', '.join(k for k in MODELS if MODELS[k]['repo'])}.")
-
-
-def installed():
-    try:
-        return sorted(p for p in models_dir().iterdir() if p.is_dir() and len(p.name) <= 64 and ALIAS.fullmatch(p.name))
-    except OSError:
-        return []
-
-
-def cmd_list(a):
-    folders = installed()
-    if folders:
-        print(f"{'NAME':20} {'SIZE':>10}  STATUS")
-    for d in folders:
-        files = [p for p in d.glob("*.nabi") if p.is_file()]
-        status = "incomplete, run nabi pull again" if not files or (d / INCOMPLETE).exists() else \
-                 "multiple .nabi files, specify a path" if len(files) > 1 else \
-                 "ready" if (d / "tokenizer.json").is_file() else "tokenizer.json is missing"
-        if "v5" in MODELS.get(d.name, {}):
-            bundle = [d / name for name in MODELS[d.name]["v5"]]
-            if status == "ready":
-                status = "standalone CUDA runner" if all(p.is_file() for p in bundle) else "incomplete, run nabi pull again"
-            files = [p for p in bundle if p.is_file()]
-        print(f"{d.name:20} {sum(p.stat().st_size for p in files) / 1e9:>7.2f} GB  {status}")
-    if not folders:
-        print(f"No models in {models_dir()}.")
-    have = {d.name for d in folders}
-    print("\nAvailable:")
-    for alias, m in MODELS.items():
-        if alias not in have:
-            note = " (standalone CUDA runner)" if "v5" in m else ""
-            print(f"  {alias:20} {m['size']:>13}  {'nabi pull ' + alias if m['repo'] else 'not published yet'}{note}")
-    return 0
-
-
-def cmd_rm(a):
-    target = model_path(a.alias)
-    # Keep the store open throughout deletion. A link at the alias is itself removable.
-    try:
-        store = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            mode = os.stat(a.alias, dir_fd=store, follow_symlinks=False).st_mode
-            if stat.S_ISLNK(mode):
-                os.unlink(a.alias, dir_fd=store)
-            elif not stat.S_ISDIR(mode):
-                raise UxError(f"{a.alias} is not a model directory.", "Check the contents of the model store.")
-            elif sys.version_info >= (3, 11):
-                shutil.rmtree(a.alias, dir_fd=store)
-            else:  # Python 3.10 on Linux lacks rmtree(dir_fd=...)
-                shutil.rmtree(Path(f"/proc/self/fd/{store}") / a.alias)
-        finally:
-            os.close(store)
-    except FileNotFoundError:
-        raise UxError(f"{a.alias} is not downloaded.", "`nabi list` shows what is.") from None
-    except NotADirectoryError:
-        raise UxError("The model store must be a real directory.", "Check NABI_HOME and its models directory.") from None
-    print(f"removed {a.alias}")
-    return 0
-
-
-def downloader():
-    """The start of a command that takes the arguments of `hf download`, or None."""
-    exe = shutil.which("hf") or shutil.which("huggingface-cli")
-    if exe:
-        return [exe, "download"]
-    for module in ("huggingface_hub.cli.hf", "huggingface_hub.commands.huggingface_cli"):
-        try:
-            __import__(module)
-        except ImportError:
-            continue
-        return [sys.executable, "-m", module, "download"]
-    return None
-
-
-def pull_commands(alias, folder, tool=("hf", "download")):
-    m = MODELS[alias]
-    if "v5" in m:
-        return [[*tool, m["repo"], *m["v5"], "LICENSE", "SHA256SUMS", "--local-dir", str(folder)]]
-    return [[*tool, m["repo"], "--include", "*.nabi", "--local-dir", str(folder)],
-            [*tool, m["tokenizer"], "tokenizer.json", "--local-dir", str(folder)]]
-
-
-def cmd_pull(a):
-    folder = model_path(a.alias)
-    if a.alias not in MODELS:
-        raise UxError(f"There is no model called {a.alias} to download.", "`nabi list` shows the available ones.")
-    m = MODELS[a.alias]
-    if not m["repo"]:
-        raise unpublished(a.alias)
-    verify = ["--expect-sha256", m["sha256"], "--verify"] if "v5" not in m else []
-    if a.dry_run:
-        print(f"{a.alias}: {m['name']}, {m['size']}, to {folder}")
-        for cmd in pull_commands(a.alias, folder):
-            print("  " + shlex.join(cmd))
-        if "v5" in m:
-            print(f"  (cd {shlex.quote(str(folder))} && sha256sum -c SHA256SUMS)")
-            print("Dry run: nothing was downloaded. This model requires the standalone Qwen4 CUDA runner.")
-            return 0
-        check = shlex.join(["python3", str(TOOLS / "nabi_inspect.py"), *verify])
-        print(f"  {check} {shlex.quote(str(folder))}/*.nabi\nDry run: nothing was downloaded.")
-        return 0
-    tool = downloader()
-    if not tool:
-        raise UxError("The Hugging Face downloader is not installed.",
-                      f"pipx install huggingface_hub (or pip install -U huggingface_hub), then: nabi pull {a.alias}")
-    if folder.parent.is_symlink() or folder.is_symlink():
-        raise UxError("Cannot download through a model directory symlink.", "Set NABI_HOME to the desired storage location.")
-    folder.mkdir(parents=True, exist_ok=True)
-    have = 0
-    for p in folder.rglob("*"):
-        if p.is_symlink():
-            raise UxError(f"The download directory contains a symlink at {p}.", "Use a clean model directory.")
-        if p.is_file():
-            have += p.stat().st_size
-    free = shutil.disk_usage(folder).free
-    if free + have < m["size_gb"] * 1e9 + 2e8:
-        raise UxError(f"{folder} has {free / 1e9:.1f} GB free, and {a.alias} needs {m['size']}.",
-                      "Free some disk space, or set NABI_HOME to a folder on a bigger disk.")
-    print(f"Downloading {a.alias} ({m['size']}) to {folder}", flush=True)
-    # Keep interrupted downloads resumable, but never advertise an unchecked file as ready.
-    marker = folder / INCOMPLETE
-    marker.touch()
-    env = os.environ.copy()
-    env.pop("NABI_API_KEY", None)
-    for cmd in pull_commands(a.alias, folder, tool):
-        if subprocess.run(cmd, env=env).returncode:
-            raise UxError(f"The download of {cmd[len(tool)]} failed.",
-                          f"Check the network connection and run `nabi pull {a.alias}` again; it continues where it stopped.")
-    path = nabi_file(folder)
-    if not path or not (folder / "tokenizer.json").is_file():
-        raise UxError("The download finished, but files are missing.", f"nabi rm {a.alias}, then nabi pull {a.alias}")
-    print("Verifying...", flush=True)
-    if "v5" in m:
-        from nabi_inspect import file_sha256
-        for name, expected in m["v5"].items():
-            file = folder / name
-            if not file.is_file() or file.is_symlink():
-                raise UxError(f"Missing regular file {name}.", f"Run `nabi pull {a.alias}` again.")
-            with file.open("rb") as f:
-                if file_sha256(f) != expected:
-                    raise UxError(f"{name} differs from the published file.", f"nabi rm {a.alias}, then nabi pull {a.alias}")
-        marker.unlink()
-        print("All three files verified. Build the standalone CUDA runner as in docs/QWEN4_NABI_V5.md.")
-        print(qwen4_command(path))
-        return 0
-    r = subprocess.run([sys.executable, "-B", str(TOOLS / "nabi_inspect.py"), *verify, str(path)], capture_output=True, text=True)
-    if r.returncode:
-        say((r.stdout + r.stderr).strip()[-2000:])
-        raise UxError(f"{path.name} is damaged or differs from the published file.", f"nabi rm {a.alias}, then nabi pull {a.alias}")
-    marker.unlink()
-    print(f"{a.alias} is ready. Next: nabi run {a.alias}")
-    return 0
-
-
 # ---- tuning ---------------------------------------------------------------------------------------------
 
 def auto_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv_quant=None, spec=True, cuda_lib=None):
@@ -589,8 +325,43 @@ def auto_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv_quant
                 vram_target_gb=vram_target_gb if backend == "cuda" else None, notes=notes)
 
 
+# GB per position of Qwen4's KV cache and index: the whole card at 524,288 and at 4,096 positions on an RTX 4090.
+QWEN4_POSITION = {"pro-q4": 8.08e-6, "pro-q8": 12.91e-6, "fp32": 47.5e-6}
+QWEN4_LEAST = 8192
+
+
+def qwen4_need(m, ctx, kv="pro-q4"):
+    """GB of GPU memory."""
+    return m["device_gb"] - q4.POSITIONS * QWEN4_POSITION["pro-q4"] + ctx * QWEN4_POSITION[kv] + 0.3
+
+
+def qwen4_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv=None, ctx=None):
+    """auto_tune() for Qwen4, which only runs on a GPU: the longest context that fits."""
+    gpu, kv = best_gpu(detect_gpus() if gpus is None else gpus), kv or "pro-q4"
+    if backend == "cpu" or not gpu:
+        raise UxError(f"{name} needs an NVIDIA GPU.", "Use qwen3-14b on the CPU, or see `nabi doctor`.")
+    if not QWEN4_BIN.exists():
+        raise UxError("The Qwen4 engine build/nabi_qwen4_cuda is not built.",
+                      "Release archives do not have it. Build it from the source tree as in docs/QWEN4_NABI_V5.md." if (ROOT / "RELEASE").is_file() else
+                      f"Install a CUDA toolkit, then: cd {shlex.quote(str(ROOT))} && {qwen4_build_command(gpu['compute_cap'])}")
+    # A file of another name is judged as the biggest published one.
+    m = MODELS.get(name) if MODELS.get(name, {}).get("device_gb") else MODELS["qwen4-35b:2.9bit"]
+    room = vram_target_gb or vram_target(gpu)
+    if not ctx:
+        ctx = q4.POSITIONS
+        while ctx > QWEN4_LEAST and qwen4_need(m, ctx, kv) > room:
+            ctx //= 2
+    if qwen4_need(m, ctx, kv) > room:
+        smaller = "qwen4-35b:2.25bit, or " if m is not MODELS["qwen4-35b:2.25bit"] else ""
+        raise UxError(f"{name} with {ctx} positions needs about {qwen4_need(m, ctx, kv):.1f} GB of GPU memory, {gpu['name']} has {room:.1f} GB to use.",
+                      f"Use {smaller}a smaller --ctx, or free GPU memory.")
+    return dict(backend="cuda", kv=kv, ctx=ctx, gpu=gpu, spec=False, notes=[] if ctx == q4.POSITIONS else [f"context {ctx}, what fits {gpu['name']}"])
+
+
 def tune_args(tune):
     """The settings as options of nabi_run.py and nabi_serve.py."""
+    if "kv" in tune:
+        return ["--backend", "cuda", "--kv", tune["kv"], "--ctx", str(tune["ctx"])]
     out = ["--backend", tune["backend"], "--kv-quant", tune["kv_quant"]]
     if tune.get("pro_kv"):
         out.append("--pro-kv")
@@ -628,6 +399,19 @@ def prepare(a):
     if not a.model:
         raise UxError("No model given.", f"nabi {a.command} qwen3-14b, or nabi {a.command} --mock to try it without a model.")
     name, path = resolve_model(a.model)
+    if q4.is_v5(path):
+        if a.kv_quant or a.pro_kv:
+            raise UxError("--kv-quant and --pro-kv are not for Qwen4.", "Use --kv pro-q4, pro-q8 or fp32.")
+        tune = qwen4_tune(name, path, backend=a.backend, vram_target_gb=a.vram_target_gb, kv=a.kv, ctx=a.ctx)
+        for note in tune["notes"]:
+            say(f"note: {note}")
+        return name, path, tune
+    if a.kv == "fp32":
+        raise UxError("--kv fp32 is only for Qwen4.", "Use --kv-quant fp16 for the most precise KV cache of this model.")
+    if a.kv:
+        a.pro_kv, a.kv_quant = True, a.kv.removeprefix("pro-")
+    if a.ctx:
+        a.extra = ["--ctx", str(a.ctx), *a.extra]
     tune = auto_tune(name, path, backend=a.backend, vram_target_gb=a.vram_target_gb, kv_quant=a.kv_quant, spec=not a.no_spec)
     tune["pro_kv"] = a.pro_kv
     for note in tune["notes"]:
@@ -931,12 +715,14 @@ def bench_mock():
 def bench_model(a):
     what = a.model
     if not what:
-        ready = [d.name for d in installed() if not (d / INCOMPLETE).exists() and (d / "tokenizer.json").is_file()
+        ready = [folder_name(d) for d in installed() if not (d / INCOMPLETE).exists() and (d / "tokenizer.json").is_file()
                  and sum(p.is_file() for p in d.glob("*.nabi")) == 1]
         if len(ready) != 1:
             raise UxError("No model given.", f"nabi bench {ready[0] if ready else 'qwen3-14b'}, or nabi bench --mock")
         what = ready[0]
     name, path = resolve_model(what)
+    if q4.is_v5(path):
+        return bench_qwen4(a, name, path)
     tune = auto_tune(name, path, backend=a.backend, spec=False)  # greedy, without guesses: comparable between machines
     for note in tune["notes"]:
         say(f"note: {note}")
@@ -968,6 +754,41 @@ def bench_model(a):
                 decode_tok_s=speed, gpu=gpu, seconds=time.monotonic() - start,
                 verification=dict(ok=audit["ok"], method="header, shapes and SHA-256 of the file", sha256=audit.get("sha256"),
                                   published=audit.get("sha256") == want if want else None))
+
+
+def bench_qwen4(a, name, path):
+    """Greedy, one token per pass, as for the other models."""
+    import nabi_run
+    from nabi_inspect import file_sha256
+    tune = qwen4_tune(name, path, backend=a.backend, ctx=QWEN4_LEAST)
+    tokens, start = a.max_tokens or 512, time.monotonic()
+    say(f"measuring {name} on the GPU, {tokens} tokens...")
+    tok = nabi_run.Tokenizer(path.parent)
+    ids = tok.encode("".join(text for text, _ in q4.render([dict(role="user", content=BENCH_PROMPT)], [], "off")))
+    if not 1 < tokens <= tune["ctx"] - len(ids):
+        raise UxError("This number of tokens does not fit.", f"Use --max-tokens from 2 to {tune['ctx'] - len(ids)}.")
+    try:
+        engine = q4.Engine(path, program=QWEN4_BIN, kv=tune["kv"], max_seq=tune["ctx"], env=child_env(tune))
+    except q4.EngineError as e:
+        raise UxError(e, "See the message above, and `nabi doctor`.") from None
+    try:
+        with PowerMeter(tune["gpu"]) as meter:
+            engine.bench(ids, tokens, 0)  # captures the CUDA Graphs
+            r = engine.bench(ids, tokens, 0)
+            end = time.monotonic()
+    except q4.EngineError as e:
+        raise UxError(e, "See the message above, and `nabi doctor`.") from None
+    finally:
+        engine.close()
+    watts, speed = meter.average(end - r["wall_decode_s"], end), r["wall_tok_s"]
+    say("checking the file...")
+    with path.open("rb") as f:
+        sha = file_sha256(f)
+    want = MODELS.get(name, {}).get("v5", {}).get(path.name)
+    return dict(mock=False, model=name, backend="cuda", new_tokens=r["tokens"], prefill_tok_s=r["prompt"] / r["prefill_s"], decode_tok_s=speed,
+                gpu=dict(name=tune["gpu"]["name"], average_power_w=watts, tok_s_per_w=speed / watts if watts else None),
+                seconds=time.monotonic() - start,
+                verification=dict(ok=want is None or sha == want, method="SHA-256 of the file", sha256=sha, published=sha == want if want else None))
 
 
 def cmd_bench(a):
@@ -1015,7 +836,7 @@ def parse_args(argv):
     p = command("doctor", cmd_doctor, "check this machine")
     p.add_argument("--json", action="store_true")
     p = command("pull", cmd_pull, "download and verify a model")
-    p.add_argument("alias", metavar="MODEL", help=", ".join(MODELS))
+    p.add_argument("alias", metavar="MODEL[:TAG]", help=", ".join(MODELS))
     p.add_argument("--dry-run", action="store_true", help="show what would be downloaded")
     command("list", cmd_list, "downloaded and available models")
     p = command("rm", cmd_rm, "delete a downloaded model")
@@ -1034,7 +855,9 @@ def parse_args(argv):
         p.add_argument("--mock", action="store_true", help="canned replies, without a model")
         p.add_argument("--no-think", action="store_true", help="answer without reasoning first")
         p.add_argument("--backend", choices=("cpu", "cuda"), help="default: the GPU if the model fits")
-        p.add_argument("--kv-quant", choices=("fp16", "q8", "q4"), help="KV cache format (default q8)")
+        p.add_argument("--kv", choices=q4.KV, help="centered KV cache; Qwen4's default is pro-q4, and fp32 is only for Qwen4")
+        p.add_argument("--ctx", type=positive, help="positions (default: what fits)")
+        p.add_argument("--kv-quant", choices=("fp16", "q8", "q4"), help="KV cache format of other models (default q8)")
         p.add_argument("--pro-kv", action="store_true", help="center Q8 or Q4 keys before RoPE and retain calibration in vaults")
         p.add_argument("--vram-target-gb", type=float, help="GPU memory limit (default: what is free, less a reserve)")
         p.add_argument("--no-spec", action="store_true", help="no speculative decoding")
@@ -1053,6 +876,8 @@ def parse_args(argv):
         a = ap.parse_args(argv)
     if a.command in ("run", "serve") and a.vram_target_gb is not None and not 0 <= a.vram_target_gb < 1e9:
         ap.error("--vram-target-gb is out of range")
+    if a.command in ("run", "serve") and a.kv and (a.mock or a.kv_quant or a.pro_kv):
+        ap.error("--kv needs a real model and replaces --kv-quant and --pro-kv")
     if a.command in ("run", "serve") and a.pro_kv and (a.mock or a.kv_quant == "fp16"):
         ap.error("--pro-kv needs a real model with --kv-quant q8 or q4")
     if extra and a.command not in ("run", "serve"):

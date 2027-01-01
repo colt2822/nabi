@@ -217,6 +217,11 @@ function telemetry(m) {
   show("kv-note", count(kv.used) + " of " + count(kv.capacity) + " tokens");
   $("kv-fill").style.width = percent + "%";
   $("kv-meter").setAttribute("aria-valuenow", percent.toFixed(1));
+  const prefix = m.prefix_cache;
+  show("prefix", prefix.lookups ? (100 * prefix.hit_rate).toFixed(0) + "%" : "–");
+  show("prefix-note", prefix.lookups
+    ? count(prefix.hits) + " hit · " + count(prefix.misses) + " miss · " + count(prefix.tokens_reused) + " tokens reused"
+    : "no prompts yet");
   const pro = m.pro_kv;
   $("pro-kv-tile").hidden = !pro?.enabled;
   if (pro?.enabled) {
@@ -465,6 +470,8 @@ BODY = r"""
   <div class="tile"><div class="label">KV cache</div><div class="value" id="kv">–</div>
     <div class="meter" id="kv-meter" role="meter" aria-label="KV cache in use" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="kv-fill"></div></div>
     <div class="note" id="kv-note"></div></div>
+  <div class="tile" title="Prompts that reused the KV cache of earlier turns, since startup">
+    <div class="label">Prefix cache</div><div class="value" id="prefix">–</div><div class="note" id="prefix-note"></div></div>
   <div class="tile" id="pro-kv-tile" hidden title="Last successful vault restore and hit rate since startup">
     <div class="label">PRO-KV restore</div><div class="value" id="pro-kv-restore">–</div>
     <div class="note" id="pro-kv-note"></div></div>

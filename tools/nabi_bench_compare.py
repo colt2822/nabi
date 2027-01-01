@@ -43,6 +43,8 @@ class Target:
         else:
             body.update(temperature=0, seed=args.seed, max_tokens=args.max_tokens,
                         chat_template_kwargs={"enable_thinking": False}, stream_options={"include_usage": True})
+            if self.name == "NaBi":  # every run has the same prompt, and its prefill is part of what is measured
+                body["cache_prompt"] = False
         return body
 
 

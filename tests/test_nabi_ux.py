@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests")]
 import nabi_format as fmt  # noqa: E402
 import nabi_serve as sv  # noqa: E402
+import nabi_pull as pull  # noqa: E402
 import nabi_ux as ux  # noqa: E402
 import test_nabi_end_to_end as e2e  # noqa: E402
 
@@ -93,10 +94,10 @@ class Doctor(Case):
         self.assertEqual(r["recommended"], ["qwen3-14b"])
         r = self.report([gpu("RTX 4090", 25.77, 25, "8.9")])
         self.assertEqual(r["recommended"], ["qwen3-14b", "qwen3-32b"])  # never a model without a download
-        self.assertEqual(where(r)["qwen4-35b-a3b"], "gpu")
+        self.assertEqual(where(r)["qwen4-35b:2.9bit"], "gpu")
         cpu = self.report([], ram=128)
         self.assertEqual(where(cpu)["qwen3-14b"], "cpu")
-        self.assertIsNone(where(cpu)["qwen4-35b-a3b"])
+        self.assertIsNone(where(cpu)["qwen4-35b:2.9bit"])
 
     def test_fixes(self):
         fixes = lambda *a, **k: " ".join(f["problem"] + f["fix"] for f in self.report(*a, **k)["fixes"])
@@ -191,7 +192,7 @@ class Store(Case):
             out = self.nabi("pull", "qwen3-14b", "--dry-run")[0]
         model = folder / "models" / "qwen3-14b"
         lines = out.splitlines()
-        self.assertEqual([shlex.split(line) for line in lines[1:3]], ux.pull_commands("qwen3-14b", model))
+        self.assertEqual([shlex.split(line) for line in lines[1:3]], pull.pull_commands("qwen3-14b", model))
         self.assertEqual(shlex.split(lines[3])[-1], str(model / "*.nabi"))
         self.assertFalse(folder.exists())
 
@@ -208,17 +209,24 @@ class Store(Case):
                             ("llama", "no model called"), ("../x", "not a model name")):
             self.assertIn(text, self.nabi("pull", alias, "--dry-run", status=1)[1])
 
-    def test_qwen4_pull_and_standalone_runner(self):
-        for alias, repo, table in (("qwen4-35b-a3b", "colt2822/Qwen4-35B-A3B-NABI-2.25bit", ux.QWEN4_FILES),
-                                   ("qwen4-35b-a3b-2.9bit", "colt2822/Qwen4-35B-A3B-NABI-2.9bit", ux.QWEN4_29_FILES)):
+    def test_qwen4_tags(self):
+        for alias, name, folder, repo, table in (
+                ("qwen4-35b:2.25bit", "qwen4-35b:2.25bit", "qwen4-35b-a3b", "colt2822/Qwen4-35B-A3B-NABI-2.25bit", ux.QWEN4_FILES),
+                ("qwen4-35b", "qwen4-35b:2.9bit", "qwen4-35b-a3b-2.9bit", "colt2822/Qwen4-35B-A3B-NABI-2.9bit", ux.QWEN4_29_FILES)):
             with self.subTest(alias):
-                self.qwen4_pull(alias, repo, table)
+                self.qwen4_pull(alias, name, self.models / folder, repo, table)
+        same = {"qwen4-35b": "2.9bit", "qwen4-35b:latest": "2.9bit", "qwen4-35b-a3b": "2.25bit", "qwen4-35b-a3b-2.9bit": "2.9bit"}
+        for alias, tag in same.items():
+            self.assertEqual(pull.canonical(alias), "qwen4-35b:" + tag)
+        self.assertEqual((pull.canonical("qwen3-14b:latest"), pull.canonical("my-own")), ("qwen3-14b", "my-own"))
+        for alias, text in (("qwen4-35b:3.25bit", "reserved tag"), ("qwen4-35b:9bit", "no tag '9bit'"), ("qwen3-14b:x", "no tags"),
+                            ("qwen4-35b:../x", "no tag"), ("other:tag", "not a model name")):
+            self.assertIn(text, self.nabi("pull", alias, "--dry-run", status=1)[1])
 
-    def qwen4_pull(self, alias, repo, table):
-        folder = self.models / alias
+    def qwen4_pull(self, alias, name, folder, repo, table):
         dry = self.nabi("pull", alias, "--dry-run")[0]
         self.assertIn(repo, dry)
-        self.assertIn("standalone", dry)
+        self.assertIn(name, dry)
         self.assertFalse(folder.exists())
         files = {n: b"NABIBIN1\x05\0\0\0" if n.endswith(".nabi") else n.encode() for n in table}
         hashes = {n: hashlib.sha256(data).hexdigest() for n, data in files.items()}
@@ -230,7 +238,7 @@ class Store(Case):
                 (folder / name).write_bytes(data)
             return subprocess.CompletedProcess(cmd, 0)
 
-        with mock.patch.dict(table, hashes), mock.patch.object(ux, "downloader", return_value=["hf", "download"]), \
+        with mock.patch.dict(table, hashes), mock.patch.object(pull, "downloader", return_value=["hf", "download"]), \
                 mock.patch.object(ux.shutil, "disk_usage", return_value=mock.Mock(free=10**12)), \
                 mock.patch.object(subprocess, "run", download):
             with mock.patch.dict(files, {sidecar: b"corrupt"}):
@@ -240,14 +248,15 @@ class Store(Case):
                 self.assertTrue((folder / ux.INCOMPLETE).exists())
             status, out, _ = self.main("pull", alias)
             self.assertEqual(status, 0)
-            self.assertIn("tools/qwen4_run.py", out)
-            self.assertIn(str(folder / sidecar), out)
+            self.assertIn(f"{name} is ready. Next: nabi run {name}", out)
             self.assertFalse((folder / ux.INCOMPLETE).exists())
-        self.assertRegex(self.nabi("list")[0], re.escape(alias) + r" .* standalone CUDA runner")
-        for cmd in (["run", alias, "Hello"], ["bench", str(folder)], ["serve", str(ux.nabi_file(folder))]):
-            self.assertIn("tools/qwen4_run.py", self.nabi(*cmd, status=1)[1])
+        self.assertRegex(self.nabi("list")[0], re.escape(name) + r" .* ready, needs a GPU")
+        with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES=""):
+            for cmd in (["run", alias, "Hello"], ["bench", str(folder)], ["serve", str(ux.nabi_file(folder))]):
+                self.assertIn(f"{name} needs an NVIDIA GPU", self.nabi(*cmd, status=1)[1])
         (folder / sidecar).unlink()
-        self.assertRegex(self.nabi("list")[0], re.escape(alias) + r" .* incomplete")
+        self.assertRegex(self.nabi("list")[0], re.escape(name) + r" .* incomplete")
+        self.assertIn(f"lacks {sidecar}", self.nabi("run", alias, "Hello", status=1)[1])
 
     def pull(self, verify=0):
         """Pull with a fake downloader. The commands that ran, and what main() returned."""
@@ -260,7 +269,7 @@ class Store(Case):
                 (Path(cmd[cmd.index("--local-dir") + 1]) / name).touch()
             return subprocess.CompletedProcess(cmd, 0 if cmd[0] == "hf" else verify, "", "")
 
-        with mock.patch.object(ux, "downloader", return_value=["hf", "download"]), mock.patch.object(subprocess, "run", run), \
+        with mock.patch.object(pull, "downloader", return_value=["hf", "download"]), mock.patch.object(subprocess, "run", run), \
                 mock.patch.object(ux.shutil, "disk_usage", return_value=mock.Mock(free=10**12)):
             return ran, self.main("pull", "qwen3-14b")
 
@@ -282,7 +291,7 @@ class Store(Case):
         self.assertIn("ready", self.nabi("list")[0])
 
     def test_pull_without_a_downloader(self):
-        with mock.patch.object(ux, "downloader", return_value=None):
+        with mock.patch.object(pull, "downloader", return_value=None):
             status, _, err = self.main("pull", "qwen3-14b")
         self.assertEqual(status, 1)
         self.assertIn("huggingface_hub", err)

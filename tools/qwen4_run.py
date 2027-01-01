@@ -8,6 +8,7 @@
     qwen4_run.py needle ENGINE.. --tokenizer tokenizer.json --ids test.u32 --contexts 4096 524288 --out needle.json
     qwen4_run.py project --from speed.json               what the measured passes would take on an RTX 4090 and 5090
     qwen4_run.py bits   ENGINE.. --ids test.u32          passes of 1 to 4 tokens with rejected drafts, with and without graphs
+    qwen4_run.py session ENGINE.. --ids test.u32         conversations of a server: continued and rewound against read afresh
 
 --spec: off, mtp (a token of the draft layer per pass), ngram (up to 3 tokens copied from the text), hybrid (both, up to 3).
 
@@ -309,6 +310,51 @@ def bits_command(a):
     raise SystemExit(bool(bad))
 
 
+def session_command(a):
+    """What tools/nabi_serve.py relies on: a prompt that goes on from an earlier one, or from a mark inside it, ends with the logits
+    of the same prompt read afresh. Bit for bit with passes of 32, the default here; with --prefill-chunk the size of a chunk matters."""
+    if a.prefill_chunk is None:
+        a.prefill_chunk = 0
+    ids, e, bad = np.fromfile(a.ids, "<u4"), Engine(a), 0
+    row, take = e.tmp.with_suffix(".row"), lambda at, n: ids[(at + np.arange(n)) % len(ids)]
+
+    def read(tokens, *cuts):
+        tokens.tofile(e.tmp)
+        cached = e("open", e.tmp, row, *cuts)["cached"]
+        return cached, np.fromfile(row, "<f4")
+
+    def afresh(tokens):
+        e("forget")
+        return read(tokens)[1]
+    for context in a.contexts:
+        if context < 32 or context + 200 > e.info["max_seq"]:
+            e.close()
+            raise SystemExit("session needs contexts from 32 up, and room for 200 more tokens in --max-seq")
+        first, mark = take(0, context), context - 7     # not at the end of a group of four
+        e("forget")
+        read(first, 16, mark)
+        for t in take(context, 9):
+            e("next", t, "-")
+        longer, other = take(0, context + 9 + 50), np.concatenate([first[:mark], take(70000, 61)])
+        other[mark] = (longer[mark] + 1) % 200000
+        early = np.concatenate([first[:16], take(90000, 40)])
+        early[16] = (longer[16] + 1) % 200000
+        runs = {}
+        for name, tokens, expect in (("continued", longer, context + 9), ("rewound", other, mark), ("first mark", early, 16)):
+            cached, got = read(tokens)
+            runs[name] = cached, got, tokens, expect
+        for name, (cached, got, tokens, expect) in runs.items():
+            want = afresh(tokens)
+            same, top = bool((got.view("<u4") == want.view("<u4")).all()), int(got.argmax()) == int(want.argmax())
+            good = cached == expect and (same or a.prefill_chunk > 32)
+            bad += not good
+            print(f"{context:6} {name:10} {'ok   ' if good else 'WRONG'} reused {cached} of {len(tokens)}, expected {expect} | "
+                  f"{'identical logits' if same else f'largest difference {np.abs(got - want).max():.4f}, top token ' + ('same' if top else 'differs')}", flush=True)
+    row.unlink(missing_ok=True)
+    e.close()
+    raise SystemExit(bool(bad))
+
+
 # ============================================================================ needles
 
 CITIES = ("Lisbon", "Nairobi", "Oslo", "Quito", "Hanoi")
@@ -414,8 +460,8 @@ def check_command(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    cs = {n: sub.add_parser(n) for n in ("chat", "probes", "check", "speed", "needle", "bits", "project")}
-    for n in ("chat", "probes", "check", "speed", "needle", "bits"):
+    cs = {n: sub.add_parser(n) for n in ("chat", "probes", "check", "speed", "needle", "bits", "session", "project")}
+    for n in ("chat", "probes", "check", "speed", "needle", "bits", "session"):
         q = cs[n]
         for o in ("--engine", "--nabi", "--ngram"):
             q.add_argument(o, required=True)
@@ -429,7 +475,7 @@ def main():
         q.add_argument("--prefill-math", choices=("gemm", "full", "int"), help="dense projections of a chunk: cuBLAS with binary16, or the INT8 kernels of "
                        "decoding. full and int also keep what binary16 rounds away, which costs speed and brings no logits closer")
         q.add_argument("--out")
-    for n in ("chat", "probes", "check", "speed", "needle", "bits"):
+    for n in ("chat", "probes", "check", "speed", "needle", "bits", "session"):
         cs[n].add_argument("--device", help="card, as nvidia-smi numbers them (default: CUDA_VISIBLE_DEVICES)")
     for n in ("chat", "probes"):
         cs[n].add_argument("--tokenizer", required=True)
@@ -450,6 +496,8 @@ def main():
     cs["bits"].add_argument("--ids", required=True)
     cs["bits"].add_argument("--contexts", type=int, nargs="*", default=[64, 2040])
     cs["bits"].add_argument("--tokens", type=int, default=48)
+    cs["session"].add_argument("--ids", required=True)
+    cs["session"].add_argument("--contexts", type=int, nargs="*", default=[64, 2040, 9000])
     cs["project"].add_argument("--from", dest="source", required=True)
     cs["project"].add_argument("--plain-read", type=float, default=252, help="GB/s of plain reads on the P40")
     cs["project"].add_argument("--draft-ms", type=float, default=1.4, help="measured time of one draft")
@@ -474,7 +522,7 @@ def main():
             a.spec = "mtp" if a.mtp == "1" else "off"
         elif a.spec is None:
             a.spec = "hybrid"
-    {"chat": chat_command, "probes": probes_command, "check": check_command, "speed": speed_command, "needle": needle_command, "bits": bits_command, "project": project_command}[a.cmd](a)
+    {"chat": chat_command, "probes": probes_command, "check": check_command, "speed": speed_command, "needle": needle_command, "bits": bits_command, "session": session_command, "project": project_command}[a.cmd](a)
 
 
 if __name__ == "__main__":
