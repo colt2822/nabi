@@ -92,7 +92,7 @@ class Http(unittest.TestCase):
 
 class Ollama(Http):
     def test_version(self):
-        self.assertEqual(self.get("/api/version"), {"version": "0.4.1-nabi"})
+        self.assertEqual(self.get("/api/version"), {"version": "0.5.0-nabi"})
 
     def test_tags(self):
         [m] = self.get("/api/tags")["models"]

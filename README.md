@@ -28,7 +28,8 @@ are available separately.
 **No compiler or CUDA toolkit is needed.** The `-cuda` archive of the
 [v0.5.0 release](https://github.com/colt2822/nabi/releases/tag/v0.5.0) has the Qwen4 engine with
 kernels for RTX 30, 40 and 50. It needs Linux x86-64, an NVIDIA driver, Python 3.10+, glibc 2.35 or newer, libgomp and zlib.
-Only the RTX 4090 was run with this version. There is also a [Docker image](#docker).
+The RTX 4090 is the only card the speeds below were measured on. For Qwen3 on a GPU use the
+[Docker image](#docker) or `make cuda-engine`: this archive has the GPU engine for Qwen4 only.
 
 ```bash
 for f in nabi-v0.5.0-linux-x86_64-cuda.tar.gz nabi-v0.5.0-linux-x86_64-cpu.tar.gz install.sh SHA256SUMS; do

@@ -101,7 +101,7 @@ import nabi_webui  # noqa: E402
 MAX_BODY = 16 << 20
 REUSE = 16  # a shorter common beginning is only the chat template
 THINKERS = ("qwen3", "qwen4")  # chat formats with reasoning and tools
-OLLAMA_VERSION = "0.4.1-nabi"
+OLLAMA_VERSION = "0.5.0-nabi"
 PAGE = nr.PAGE_TOKENS
 THINK, END_THINK, CALL, END_CALL = nr.THINK, nr.END_THINK, "<tool_call>", "</tool_call>"
 ENDS = ("<|im_end|>", "<|endoftext|>")
