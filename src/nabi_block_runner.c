@@ -611,7 +611,7 @@ static void rope(const nabi_block *b, float *x) {
 }
 
 /* Attention of the current token over positions 0..pos, itself included. */
-static void attention(nabi_block *b) {
+static int attention(nabi_block *b) {
     const size_t d = b->head_dim, n = b->pos + 1, share = b->heads / b->kv_heads;
     const float scale = 1.0f / sqrtf((float)d);
     uint8_t *kc = b->k_cache, *vc = b->v_cache;
@@ -629,11 +629,9 @@ static void attention(nabi_block *b) {
         uint8_t *kdst = kc + (j * b->max_seq + b->pos) * b->kv_row;
         uint8_t *vdst = vc + (j * b->max_seq + b->pos) * b->kv_row;
         if (b->kv_fmt == 2) {
-            nabi_q4_0_quantize(key, d, kdst);
-            nabi_q4_0_quantize(b->vv + j * d, d, vdst);
+            if (nabi_q4_0_quantize(key, d, kdst) || nabi_q4_0_quantize(b->vv + j * d, d, vdst)) return -1;
         } else if (b->kv_fmt == 1) {
-            nabi_q8_0_quantize(key, d, kdst);
-            nabi_q8_0_quantize(b->vv + j * d, d, vdst);
+            if (nabi_q8_0_quantize(key, d, kdst) || nabi_q8_0_quantize(b->vv + j * d, d, vdst)) return -1;
         } else {
             memcpy(kdst, key, d * sizeof(float));
             memcpy(vdst, b->vv + j * d, d * sizeof(float));
@@ -648,7 +646,7 @@ static void attention(nabi_block *b) {
 
         float max = -INFINITY, total = 0;
         uint8_t qrow[34 * 16];
-        if (b->kv_fmt) nabi_q8_0_quantize(query, d, qrow);
+        if (b->kv_fmt && nabi_q8_0_quantize(query, d, qrow)) return -1;
         for (size_t t = 0; t < n; t++) {
             const uint8_t *key = keys + t * b->kv_row;
             float dot = b->kv_fmt == 2   ? nabi_q4_0_dot(b->isa, qrow, key, d)
@@ -667,6 +665,7 @@ static void attention(nabi_block *b) {
             else b->axpy(w, (const float *)(const void *)value, out, d);
         }
     }
+    return 0;
 }
 
 long nabi_block_step(nabi_block *b, const float *x, float *y) {
@@ -680,7 +679,7 @@ long nabi_block_step(nabi_block *b, const float *x, float *y) {
     project(b, b->q, att, hidden, b->qv);
     project(b, b->k, kv, hidden, b->kv);
     project(b, b->v, kv, hidden, b->vv);
-    attention(b);
+    if (attention(b)) return -1;
     load_input(b, b->att, att);
     project(b, b->o, hidden, att, b->n);
     for (size_t i = 0; i < hidden; i++) b->h[i] = x[i] + b->n[i];

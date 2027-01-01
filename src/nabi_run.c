@@ -32,9 +32,11 @@
 #include <omp.h>
 #define PRAGMA(x) _Pragma(#x)
 #define PARALLEL_FOR(n) PRAGMA(omp parallel for schedule(static) num_threads(n))
+#define PARALLEL_FOR_OR(n, flag) PRAGMA(omp parallel for schedule(static) num_threads(n) reduction(|:flag))
 #define PARALLEL_UNEVEN(n) PRAGMA(omp parallel for schedule(dynamic) num_threads(n))
 #else
 #define PARALLEL_FOR(n) (void)(n);
+#define PARALLEL_FOR_OR(n, flag) (void)(n);
 #define PARALLEL_UNEVEN(n) (void)(n);
 #endif
 
@@ -618,7 +620,7 @@ static int pro_undo(nabi_run *r, size_t n) {
 }
 
 /* One query head over the resident pages, itself included. */
-static void attend(const nabi_run *r, unsigned l, size_t j) {
+static int attend(const nabi_run *r, unsigned l, size_t j) {
     const size_t d = r->dim, group = j / (r->heads / r->kv_heads), row = r->kv_row;
     const size_t key = kv_offset(r, l, 0, group), value = kv_offset(r, l, 1, group);
     const float scale = 1.0f / sqrtf((float)d);
@@ -628,7 +630,7 @@ static void attend(const nabi_run *r, unsigned l, size_t j) {
     float *out = r->out + j * d, *score = r->score + j * r->mem.kv_tokens;
     float *page_sum = r->page_sum + j * r->mem.kv_frames;
     uint8_t qrow[34 * 16];
-    if (q8 || q4) nabi_q8_0_quantize(query, d, qrow);
+    if ((q8 || q4) && nabi_q8_0_quantize(query, d, qrow)) return -1;
     const float *probe = r->pro && r->pos >= PRO ? r->probe + j * d : NULL;
     if (probe) nabi_kvq_mean_probe(d, r->key_mean + (l * r->kv_heads + group) * d, query, r->probe + j * d);
 
@@ -673,6 +675,7 @@ static void attend(const nabi_run *r, unsigned l, size_t j) {
         }
         page_sum[v] = share;
     }
+    return 0;
 }
 
 static int attention(nabi_run *r, unsigned l) {
@@ -703,8 +706,10 @@ static int attention(nabi_run *r, unsigned l) {
         if (sketch) axpy_scalar(1, query, r->query_sum + j / share * d, d);
         rope(r, query);
     }
-    PARALLEL_FOR(r->threads)
-    for (long j = 0; j < (long)r->heads; j++) attend(r, l, (size_t)j);
+    int bad_query = 0;
+    PARALLEL_FOR_OR(r->threads, bad_query)
+    for (long j = 0; j < (long)r->heads; j++) bad_query |= attend(r, l, (size_t)j);
+    if (bad_query) return fail(r, "non-finite query");
     if (r->pro && r->pos + 1 == PRO && pro_fit(r, l)) return fail(r, "non-finite key");
 
     if (!r->hook) return 0;

@@ -121,7 +121,8 @@ void nabi_block_free(nabi_block *b);
 void nabi_block_reset(nabi_block *b); /* back to position 0 */
 
 /* Forward pass of the next token: hidden state x[hidden] -> y[hidden]; x == y is
- * allowed. Returns its position, or -1 if the cache is full. Not thread-safe. */
+ * allowed. Returns its position, or -1 without advancing if the cache is full
+ * or attention quantization fails. Not thread-safe. */
 long nabi_block_step(nabi_block *b, const float *x, float *y);
 
 /* For tests: copy the activation codes of every later step into `codes`, which must

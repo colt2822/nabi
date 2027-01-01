@@ -306,6 +306,7 @@ class Build:
         lib.nabi_file_open.argtypes, lib.nabi_file_open.restype = [C.c_char_p, C.c_char_p, C.c_size_t], P
         lib.nabi_file_close.argtypes = [P]
         lib.nabi_block_new.argtypes, lib.nabi_block_new.restype = [P, C.c_uint, C.c_size_t, C.c_int, C.c_char_p, C.c_size_t], P
+        lib.nabi_block_set_kv_dtype.argtypes = [P, C.c_uint32]
         lib.nabi_block_step.argtypes, lib.nabi_block_step.restype = [P, P, P], C.c_long
         lib.nabi_block_free.argtypes = [P]
         lib.nabi_block_trace_len.argtypes, lib.nabi_block_trace_len.restype = [P], C.c_size_t
@@ -473,6 +474,36 @@ class FileTest(unittest.TestCase):
 
 
 class CpuTest(unittest.TestCase):
+    def test_quantized_attention_rejects_nonfinite_projections(self):
+        lib, tensors = B.lib, make_tensors(DENSE)
+        err = C.create_string_buffer(300)
+        vector = C.c_float * DENSE["hidden"]
+        x, y = vector(*inputs(1)[0]), vector()
+        for part in ("q", "k", "v"):
+            # Only the last head has a bad scale. write_model recomputes the checksums.
+            name = f"model.layers.0.self_attn.{part}_proj.nabi_panels"
+            dtype, rows, cols, data = tensors[name]
+            bad = dtype, rows, cols, data[:-2] + struct.pack("<e", math.nan)
+            path = write_model(B.dir / f"bad_{part}.nabi", DENSE, {**tensors, name: bad})
+            f = lib.nabi_file_open(os.fsencode(path), err, len(err))
+            self.assertTrue(f, err.value)
+            self.addCleanup(lib.nabi_file_close, f)
+            for kv in (nr.Q4_0, nr.Q8_0):
+                with self.subTest(part=part, kv=kv, runner="block"):
+                    b = lib.nabi_block_new(f, 0, 16, SCALAR, err, len(err))
+                    self.assertTrue(b, err.value)
+                    self.addCleanup(lib.nabi_block_free, b)
+                    self.assertEqual(lib.nabi_block_set_kv_dtype(b, kv), 0)
+                    self.assertEqual(lib.nabi_block_step(b, x, y), -1)
+                why = "non-finite query" if part == "q" else "non-finite key or value"
+                with self.subTest(part=part, kv=kv, runner="model"), nr.Engine(path, kv_dtype=kv, threads=2, max_seq=16) as e:
+                    with self.assertRaisesRegex(nr.RunError, why):
+                        e.step(0)
+                    self.assertEqual(e.lib.nabi_run_position(e.run), 0)
+                    e.reset()
+                    with self.assertRaisesRegex(nr.RunError, why):
+                        e.step_k([0, 1], last_only=True)
+
     def test_copies_of_a_dense_mlp_have_its_bits(self):
         for isa in B.isas:
             for kv in (nr.F16, nr.F32, nr.Q8_0):
