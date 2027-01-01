@@ -1,0 +1,62 @@
+# The tests that need no GPU and no model: `make test`, with every test file in a process of its own.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        # The tools need the standard library only. NumPy enables the tests of the Qwen4 runner and its n-gram table.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libssl-dev
+          python -m pip install numpy
+      - name: Build
+        run: make -j"$(nproc)" nabi
+      - name: C and Python tests
+        run: make -k -j"$(nproc)" --output-sync=target test PYTHON=python
+      - name: Command line without a model
+        run: |
+          bin/nabi run --mock "Hello"
+          bin/nabi bench --mock
+          bin/nabi list
+          bin/nabi pull --dry-run qwen4-35b
+
+  qwen4-reference:
+    name: Qwen4 kernels against Transformers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libssl-dev
+          python -m pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy transformers==5.27.1
+      - name: Reference implementation
+        run: make test_nabi_qwen4_ops.run PYTHON=python
