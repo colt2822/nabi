@@ -209,13 +209,18 @@ class Store(Case):
             self.assertIn(text, self.nabi("pull", alias, "--dry-run", status=1)[1])
 
     def test_qwen4_pull_and_standalone_runner(self):
-        alias = "qwen4-35b-a3b"
+        for alias, repo, table in (("qwen4-35b-a3b", "colt2822/Qwen4-35B-A3B-NABI-2.25bit", ux.QWEN4_FILES),
+                                   ("qwen4-35b-a3b-2.9bit", "colt2822/Qwen4-35B-A3B-NABI-2.9bit", ux.QWEN4_29_FILES)):
+            with self.subTest(alias):
+                self.qwen4_pull(alias, repo, table)
+
+    def qwen4_pull(self, alias, repo, table):
         folder = self.models / alias
         dry = self.nabi("pull", alias, "--dry-run")[0]
-        self.assertIn("colt2822/Qwen4-35B-A3B-NABI-2.25bit", dry)
+        self.assertIn(repo, dry)
         self.assertIn("standalone", dry)
         self.assertFalse(folder.exists())
-        files = {n: b"NABIBIN1\x05\0\0\0" if n.endswith(".nabi") else n.encode() for n in ux.QWEN4_FILES}
+        files = {n: b"NABIBIN1\x05\0\0\0" if n.endswith(".nabi") else n.encode() for n in table}
         hashes = {n: hashlib.sha256(data).hexdigest() for n, data in files.items()}
         sidecar = next(n for n in files if n.endswith(".ngram_q4"))
 
@@ -225,7 +230,7 @@ class Store(Case):
                 (folder / name).write_bytes(data)
             return subprocess.CompletedProcess(cmd, 0)
 
-        with mock.patch.dict(ux.QWEN4_FILES, hashes), mock.patch.object(ux, "downloader", return_value=["hf", "download"]), \
+        with mock.patch.dict(table, hashes), mock.patch.object(ux, "downloader", return_value=["hf", "download"]), \
                 mock.patch.object(ux.shutil, "disk_usage", return_value=mock.Mock(free=10**12)), \
                 mock.patch.object(subprocess, "run", download):
             with mock.patch.dict(files, {sidecar: b"corrupt"}):
@@ -238,11 +243,11 @@ class Store(Case):
             self.assertIn("tools/qwen4_run.py", out)
             self.assertIn(str(folder / sidecar), out)
             self.assertFalse((folder / ux.INCOMPLETE).exists())
-        self.assertRegex(self.nabi("list")[0], r"qwen4-35b-a3b .* standalone CUDA runner")
+        self.assertRegex(self.nabi("list")[0], re.escape(alias) + r" .* standalone CUDA runner")
         for cmd in (["run", alias, "Hello"], ["bench", str(folder)], ["serve", str(ux.nabi_file(folder))]):
             self.assertIn("tools/qwen4_run.py", self.nabi(*cmd, status=1)[1])
         (folder / sidecar).unlink()
-        self.assertRegex(self.nabi("list")[0], r"qwen4-35b-a3b .* incomplete")
+        self.assertRegex(self.nabi("list")[0], re.escape(alias) + r" .* incomplete")
 
     def pull(self, verify=0):
         """Pull with a fake downloader. The commands that ran, and what main() returned."""

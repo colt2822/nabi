@@ -13,6 +13,7 @@
  *     ppl FILE START COUNT WINDOW [OUT]  sum of -log p over COUNT windows, from an empty state each. OUT: FP32 per token
  *     logits FILE PASS OUT          logits of all positions, fed PASS tokens at a time. OUT: FP32 [tokens][vocab]
  *     trace FILE OUT                streams after the embedding and every layer, of up to 32 tokens: FP32 [41][tokens][8192]
+ *     prefill FILE                  reads the prompt twice: once timed, once with a clock on every part
  *     force FILE FROM GRAPH [K] [OUT] feeds tokens from FROM on, K at a time (default 1). For K > 1, some wrong tokens
  *                                   are taken back. OUT: FP32 logits of the tokens that stay
  *     profile FILE FROM             the same without a graph, timed part by part
@@ -34,6 +35,10 @@
 #include "nabi_qwen4_prokv.cuh"
 #include "nabi_225bit_cuda.cuh"
 #include "nabi_block.h"
+#if !defined(NABI_QWEN4_SM61)
+#include "nabi_qwen4_prefill.cuh"
+#define NABI_QWEN4_BULK 1
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -1359,10 +1364,113 @@ struct engine {
     }
     void wait() { CHECK(cudaStreamSynchronize(s)); }
 
+#ifdef NABI_QWEN4_BULK
+    /* ---- chunks of a prompt, see nabi_qwen4_prefill.cuh ---- */
+    bulk_prefill bulk;
+    struct stage { uint16_t *embed = nullptr; uint8_t *rows = nullptr; cudaEvent_t done = nullptr; } stages[2]; /* pinned; one is filled while the card uses the other */
+    void start_bulk(int tokens, bool tensor) {
+        REQUIRE(prokv, "--prefill-chunk needs --kv pro-q4");
+        bulk.tensor = tensor;
+        bulk.start(s, tokens, max_seq);
+        state_bytes += bulk.bytes;
+        for (stage &t : stages) {
+            CHECK(cudaMallocHost(&t.embed, (size_t)(tokens + 1) * 4096)), CHECK(cudaMallocHost(&t.rows, (size_t)tokens * Q4_GRAM_HEADS * grams.stride));
+            CHECK(cudaEventCreate(&t.done));
+        }
+        wait();
+    }
+    /* A layer over the chunk, as block(). The streams are owed `debt`; afterwards the output o with the weights w. */
+    void bulk_block(const layer &l, float *streams, int k, int p, const float *rope, const float *&debt, int &owed, int from) {
+        bulk_prefill &B = bulk;
+        B.flow(l.hc[0], streams, k, debt, owed, !B.tensor, B.tensor), part("bulk: residual, norm, mix before attention");
+        if (l.full) B.sparse(l, k, p, rope), part("bulk: sparse attention");
+        else B.linear(l, k, from), part("bulk: DeltaNet");
+        debt = B.o, owed = Q4_OWE_WEIGHTED;
+        B.flow(l.hc[1], streams, k, debt, owed, true, false), part("bulk: residual, norm, mix before experts");
+        B.experts(l, k), part("bulk: experts");
+    }
+    /* k tokens at `pos`, all of which stay. `drafts`: how many of them have a successor in the prompt, for the draft layer. ids
+     * has those too: max(k, drafts + 1) tokens. */
+    void bulk_pass(const int32_t *ids, int k, stage &t, bool with_head, int drafts) {
+        REQUIRE(pos + k <= max_seq, "the context is full: --max-seq %d", max_seq);
+        REQUIRE(!next_kept.late, "a chunk after undecided tokens");
+        bulk_prefill &B = bulk;
+        const int from = next_kept.past, rows = std::max(k, drafts + 1); /* of embeddings */
+        CHECK(cudaEventSynchronize(t.done));
+        for (int i = 0; i < rows; i++) {
+            REQUIRE(ids[i] >= 0 && ids[i] < vocab, "token id out of range");
+            memcpy(t.embed + (size_t)i * 2048, embed + (size_t)ids[i] * 2048, 4096);
+        }
+        for (int at = 0; at < k; at += WIDE) {
+            const int now = std::min<int>(WIDE, k - at);
+            int32_t seen[WIDE + 2];
+            int64_t want[WIDE * Q4_GRAM_HEADS];
+            for (int i = 0; i < now + 2; i++) seen[i] = at + i >= 2 ? ids[at + i - 2] : before[at + i];
+            for (int i = 0; i < now; i++) for (int h = 0; h < Q4_GRAM_HEADS; h++) want[i * Q4_GRAM_HEADS + h] = q4_ple_id(ple, seen, i, h);
+            grams.get(want, now * Q4_GRAM_HEADS, t.rows + (size_t)at * Q4_GRAM_HEADS * grams.stride);
+        }
+        part(nullptr);
+        CHECK(cudaMemcpyAsync(B.raw, t.embed, (size_t)rows * 4096, cudaMemcpyHostToDevice, s));
+        B.to_float((const uint16_t *)B.raw, (size_t)rows * 2048, B.e);
+        const float *debt = B.e;
+        int owed = Q4_OWE_FIRST;
+        part("bulk: embedding");
+        for (int i = 0; i < 40; i++) {
+            if (i == PLE_LAYER) {
+                q4_inject(B.X, debt, B.w, k, s), owed = Q4_OWE_NOTHING;
+                q4_ple_args a = ple;
+                a.table = (const uint16_t *)t.rows, a.k = k, a.ids = nullptr, a.tokens = nullptr, a.y = B.x;
+                if (grams.q4) q4_ple_int4(a, s); else q4_ple_lookup(a, s);
+                CHECK(cudaEventRecord(t.done, s)); /* the host may write the next rows */
+                B.gram({ple_key, ple_value, ple_nk, ple_nq, ple_nc, ple_conv, ple_in}, k, from);
+                part("bulk: n-gram layer");
+            }
+            bulk_block(L[i], B.X, k, pos, turn, debt, owed, from);
+        }
+        q4_inject(B.X, debt, B.w, k, s);
+        for (int i = std::max(0, k - 2); i < k; i++) before[0] = before[1], before[1] = ids[i];
+        pos += k, next_kept = {0, 0};
+        this->owed = Q4_OWE_NOTHING;
+        if (with_head) { /* the other passes go on from X[0] */
+            CHECK(cudaMemcpyAsync(X, B.X + (size_t)(k - 1) * Q4_WIDE, Q4_WIDE * 4, cudaMemcpyDeviceToDevice, s));
+            flow(last, X, 1, h), head(h, 1), pick(1);
+            part("bulk: head");
+        }
+        if (drafts) { /* draft_pass() without a proposal: token t + 1 after the streams of token t */
+            const layer &l = L[40];
+            const float *next = B.e + 2048;
+            q4_norm({next, nd_embedding, B.x, nullptr, drafts, 1, 2048, 1, 2048, 2048, 2048, 0, 1e-6f}, s);
+            bulk_narrow_kernel<<<(drafts + 1) / 2, 256, 0, s>>>(B.x, B.half, (size_t)drafts * 2048);
+            B.to_half(fc_embedding, 2048 * 2048, B.wide16);
+            B.gemm(B.wide16, CUDA_R_16F, 2048, 2048, B.half, 1.0f / BULK_UP, B.o, CUDA_R_32F, drafts);
+            norm(B.X, nd_hidden, B.big, drafts);
+            bulk_narrow_kernel<<<drafts * 2, 256, 0, s>>>(B.big, B.n, (size_t)drafts * Q4_WIDE);
+            B.to_half(fc_hidden, 2048 * 2048, B.wide16);
+            B.gemm(B.wide16, CUDA_R_16F, 2048, 2048, B.n, 1.0f / BULK_UP, B.D, CUDA_R_32F, 4 * drafts);
+            debt = B.o, owed = Q4_OWE_PLAIN;
+            bulk_block(l, B.D, drafts, dpos, turn + Q4_ROPE_DIM, debt, owed, 0);
+            dpos += drafts;
+            part("bulk: draft layer");
+        }
+    }
+    int prefill_bulk(const std::vector<int32_t> &ids, bool with_draft) {
+        const int all = (int)ids.size();
+        for (int at = 0, k, i = 0; at < all; at += k, i ^= 1) {
+            k = std::min(bulk.most, all - at);
+            bulk_pass(&ids[at], k, stages[i], at + k == all, with_draft ? std::min(k, all - 1 - at) : 0);
+        }
+        wait();
+        return 1;
+    }
+#endif
+
     /* Feeds a prompt. Afterwards h_token has the next token, and X[k - 1] of the last pass the streams of the last one. */
     int prefill(const std::vector<int32_t> &ids, bool with_draft) {
         const int all = (int)ids.size();
         int k = 0;
+#ifdef NABI_QWEN4_BULK
+        if (bulk.most && !pos && all > WIDE) return prefill_bulk(ids, with_draft);
+#endif
         for (int at = 0; at < all; at += k) {
             k = std::min<int>(WIDE, all - at);
             pass(&ids[at], k, at + k == all ? LAST : NO_HEAD, true, false);
@@ -1647,7 +1755,8 @@ static void cold_check(engine &E) {
 
 int main(int argc, char **argv) {
     const char *model = nullptr, *table = nullptr, *rows = nullptr;
-    int max_seq = 0, keep = 0, one_launch = 1;
+    int max_seq = 0, keep = 0, one_launch = 1, chunk = -1;
+    bool tensor = true;
     bool prokv = true;
     bool prewarm = false;
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -1672,10 +1781,20 @@ int main(int argc, char **argv) {
             prokv = mode == "pro-q4";
         }
         else if (o == "--flow") one_launch = atoi(argv[i + 1]);
+        else if (o == "--prefill-chunk") {
+            char *end;
+            const long n = strtol(argv[i + 1], &end, 10);
+            REQUIRE(!*end && n >= 0 && n <= 2048 && n % 32 == 0, "--prefill-chunk must be 0 (passes of 32) or a multiple of 32 up to 2048");
+            chunk = (int)n;
+        } else if (o == "--prefill-math") {
+            const std::string math = argv[i + 1];
+            REQUIRE(math == "gemm" || math == "int", "--prefill-math must be gemm or int");
+            tensor = math == "gemm";
+        }
         else if (o == "--keep-cached") keep = atoi(argv[i + 1]);
         else REQUIRE(false, "unknown option %s", o.c_str());
     }
-    REQUIRE(model && argc % 2, "usage: %s --nabi FILE --ngram FILE [--prewarm-ngram 0|1] [--rows FILE] [--max-seq N] [--kv pro-q4|fp32] [--flow 0|1] [--keep-cached 0|1]", argv[0]);
+    REQUIRE(model && argc % 2, "usage: %s --nabi FILE --ngram FILE [--prewarm-ngram 0|1] [--rows FILE] [--max-seq N] [--kv pro-q4|fp32] [--flow 0|1] [--keep-cached 0|1] [--prefill-chunk N] [--prefill-math gemm|int]", argv[0]);
     if (!max_seq) max_seq = prokv ? 524288 : 8192;
     CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
     CHECK(cudaSetDevice(0));
@@ -1691,6 +1810,14 @@ int main(int argc, char **argv) {
     CHECK(cudaMemGetInfo(&free0, &total));
     engine E(f, g, max_seq, keep, prokv);
     E.one_launch = one_launch;
+#ifdef NABI_QWEN4_BULK
+    if (chunk < 0) chunk = prokv && p.major >= 8 ? std::min(1024, (max_seq + 31) / 32 * 32) : 0;
+    if (chunk > WIDE) E.start_bulk(chunk, tensor);
+    else chunk = 0;
+#else
+    REQUIRE(chunk <= WIDE, "--prefill-chunk needs a build without NABI_QWEN4_SM61");
+    (void)tensor, chunk = 0;
+#endif
     CHECK(cudaMemGetInfo(&free1, &total));
     const double warm_start = now();
     const long resident = prewarm ? (long)g.prewarm(E.embed, (size_t)E.vocab * 4096) : -1;
@@ -1698,10 +1825,10 @@ int main(int argc, char **argv) {
     if (g.base) madvise((void *)g.base, g.bytes, MADV_RANDOM);
     printf("{\"ready\": true, \"card\": \"%s\", \"bus\": %d, \"load_s\": %.1f, \"weight_bytes\": %zu, \"weight_gib\": %.3f, \"bank_bytes\": %zu, \"state_and_work_bytes\": %zu, "
            "\"allocated_bytes\": %zu, \"max_seq\": %d, \"kv\": \"%s\", \"index\": \"%s\", \"kv_bytes\": %zu, \"index_bytes\": %zu, \"free_bytes\": %zu, \"total_bytes\": %zu, "
-           "\"ngram_format\": \"%s\", \"ngram_bytes\": %zu, \"prewarm_s\": %.3f, \"ngram_resident_pages\": %ld, \"ngram_pages\": %zu}\n",
+           "\"ngram_format\": \"%s\", \"ngram_bytes\": %zu, \"prewarm_s\": %.3f, \"ngram_resident_pages\": %ld, \"ngram_pages\": %zu, \"prefill_chunk\": %d, \"prefill_math\": \"%s\"}\n",
            p.name, p.pciBusID, now() - t, E.weight_bytes, E.weight_bytes / 1073741824.0, E.bank_bytes, E.state_bytes, free0 - free1, max_seq,
            prokv ? "pro-q4" : "fp32", prokv ? "int8" : "fp32", E.kv_bytes, E.index_bytes, free1, total,
-           g.q4 ? "q4" : "bf16", g.bytes, warm_seconds, resident, (g.bytes + g.page - 1) / g.page);
+           g.q4 ? "q4" : "bf16", g.bytes, warm_seconds, resident, (g.bytes + g.page - 1) / g.page, chunk, !chunk ? "passes of 32" : tensor ? "gemm" : "int");
     fflush(stdout);
     char *line = nullptr;
     size_t cap = 0;
@@ -1757,6 +1884,19 @@ int main(int argc, char **argv) {
             for (auto &q : parts) printf("%s\"%s\": {\"ms_per_token\": %.3f, \"times\": %.0f}", &q == &*parts.begin() ? "" : ", ", q.first.c_str(),
                                          q.second.first / (ids.size() - from) * 1e3, (double)q.second.second / (ids.size() - from));
             printf("}\n");
+        } else if (what == "prefill") { /* seconds for the whole prompt, and where they go when every part waits for the card */
+            REQUIRE(in >> file, "prefill FILE");
+            const std::vector<int32_t> ids = read_ids(file);
+            E.reset(), E.wait();
+            const double from = now();
+            E.prefill(ids, false), E.wait();
+            const double took = now() - from;
+            std::map<std::string, std::pair<double, int>> parts;
+            E.reset(), E.wait(), E.profile = &parts;
+            E.prefill(ids, false), E.wait(), E.profile = nullptr;
+            printf("{\"prompt\": %zu, \"prefill_s\": %.4f, \"tok_s\": %.1f, \"us_per_token\": {", ids.size(), took, ids.size() / took);
+            for (auto &q : parts) printf("%s\"%s\": %.2f", &q == &*parts.begin() ? "" : ", ", q.first.c_str(), q.second.first / ids.size() * 1e6);
+            printf("}}\n");
         } else if (what == "cold") cold_check(E);
         else if (what == "quit") break;
         else REQUIRE(what.empty(), "unknown command %s", what.c_str());

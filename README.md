@@ -5,13 +5,42 @@
   </picture>
 </p>
 
-NaBi runs quantized language models on a single machine. [v0.4.0](https://github.com/colt2822/nabi/releases/tag/v0.4.0)
+NaBi runs quantized language models on a single machine. [v0.4.1](https://github.com/colt2822/nabi/releases/tag/v0.4.1)
 includes the Qwen3 CPU and CUDA engines, a local chat page and a standalone CUDA runner for
-[Qwen4-35B-A3B](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit).
+[Qwen4-35B-A3B](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit).
 
-## Qwen4-35B-A3B at 512K
+## Qwen4-35B-A3B: fast prefill and a 2.9-bit model
 
-The v5 runner decoded **142, 175 and 189 tokens/s** without drafts on the RTX 3090, 4090 and 5090.
+v0.4.1 reads long prompts in chunks of 1,024 tokens. On one RTX 4090 that is **8,700 tokens/s at 4K and
+6,596 at 512K** with the 2.25-bit model, 6.8 to 8.1 times as fast as v0.4.0. A 512K prompt takes 79 seconds instead
+of 9 minutes. Decode speed is unchanged.
+
+The new [2.9-bit model](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit) keeps 65% of the routed experts at 3.25 bits instead of 25%.
+It solves **146 of 164 HumanEval problems (89.0%)**. The 2.25-bit model solved 139 (84.8%).
+
+| RTX 4090, 2.9-bit model | 4K | 64K | 256K | 512K |
+|---|---:|---:|---:|---:|
+| Prefill, tokens/s | 8,589 | 8,082 | 7,307 | 6,521 |
+| Decode, no drafts, tokens/s | 191 | 189 | 182 | 174 |
+| Decode, hybrid drafts, tokens/s | 288 | 265 | 264 | 287 |
+
+The 4K and 64K figures are medians of three runs, the others single runs, on WikiText with the PRO-Q4 KV cache allocated
+for 512K. Prefill is from the runs without drafts. Hybrid mode reads the prompt about 3 to 5% slower. Draft speed
+depends on the text. Drafts did not change any output token in these runs. The card peaked at 18,797 MiB, so a 512K context needs
+a 24 GB card. One 512K retrieval prompt returned all three codes.
+
+**About the HumanEval score.** One greedy attempt per problem, thinking off, 2,048 tokens at most. The two models differ on 15
+problems, 11 to 4 in favor of 2.9 bits (exact McNemar p = 0.12), so the gain is likely but not proven by this test. The 2.25-bit
+score used the v0.4.0 prefill. On the same prompts and grader llama.cpp solved 151 with a 2-bit GGUF and 153 with Q4_K_M.
+
+**Chunked prefill changes the last digits of the logits,** so greedy text can differ from v0.4.0. `--prefill-chunk 0`
+restores the old path bit for bit and saves about 0.7 GB of GPU memory.
+
+### v0.4.0 measurements at 512K on three cards
+
+These used the 2.25-bit model and the old prefill, which is why their prefill takes minutes.
+
+The v0.4.0 runner decoded **142, 175 and 189 tokens/s** without drafts on the RTX 3090, 4090 and 5090.
 Each run used one GPU, a 523,776-token prompt and 512 output tokens. The table separates prompt
 processing (prefill) from wall-clock decode throughput in tokens/s. MTP uses the model's
 multi-token prediction layer. Hybrid mode also proposes tokens from earlier text.
@@ -33,7 +62,7 @@ suite had unresolved reference or driver issues on these RTX hosts. See the
 
 ### Run Qwen4 on one GPU
 
-Use the [v0.4.0 source](https://github.com/colt2822/nabi/tree/v0.4.0) on Linux with a C++17 compiler,
+Use the [v0.4.1 source](https://github.com/colt2822/nabi/tree/v0.4.1) on Linux with a C++17 compiler,
 Make, zlib development headers, Python 3.10+ and CUDA. The Qwen4 executable is built separately
 from the Qwen3 CLI, server and CPU release archive. From the source directory, set `QWEN4_ARCH`
 to `86` for the RTX 3090, `89` for the 4090 or `120` for the 5090 (CUDA 12.8 or later).
@@ -41,20 +70,21 @@ to `86` for the RTX 3090, `89` for the 4090 or `120` for the 5090 (CUDA 12.8 or 
 ```bash
 make -B qwen4-cuda QWEN4_ARCH=89
 python3 -m pip install numpy tokenizers huggingface_hub
-hf download colt2822/Qwen4-35B-A3B-NABI-2.25bit --local-dir models/qwen4
+hf download colt2822/Qwen4-35B-A3B-NABI-2.9bit --local-dir models/qwen4
 (cd models/qwen4 && sha256sum -c SHA256SUMS)
-M=models/qwen4/qwen4_35b_a3b_25_75
+M=models/qwen4
 python3 tools/qwen4_run.py chat --engine build/nabi_qwen4_cuda \
-  --nabi "$M.nabi" --ngram "$M.ngram_q4" --tokenizer models/qwen4/tokenizer.json \
+  --nabi $M/qwen4_35b_a3b_65_35.nabi --ngram $M/qwen4_35b_a3b_25_75.ngram_q4 --tokenizer $M/tokenizer.json \
   --kv pro-q4 --prewarm-ngram --max-seq 524288 --spec hybrid \
   --prompt "What is the capital of France?"
 ```
 
-The launcher defaults to GPU 0 and respects `CUDA_VISIBLE_DEVICES`. The download is about 24 GB.
+The launcher defaults to GPU 0 and respects `CUDA_VISIBLE_DEVICES`. The download is about 26 GB.
 The 10.56 GB n-gram table stays in host memory when enough RAM is available. Reduce `--max-seq`
 to save GPU memory. The limit counts both prompt and output tokens.
 
-You can also download to the NaBi store with `./bin/nabi pull qwen4-35b-a3b`. It checks the
+You can also download to the NaBi store with `./bin/nabi pull qwen4-35b-a3b-2.9bit`, or `qwen4-35b-a3b` for the
+2.25-bit model, which needs about 1.6 GB less GPU memory. It checks the
 SHA-256 of both weight files and the tokenizer, then prints a command for the standalone
 runner. Use `--dry-run` to preview the download.
 
@@ -92,9 +122,9 @@ The RTX 3060 Ti ran at 59.7 tok/s during power measurements. The other decode sp
 
 ### Install a Linux x86-64 release
 
-Download [the v0.4.0 CPU archive](https://github.com/colt2822/nabi/releases/download/v0.4.0/nabi-v0.4.0-linux-x86_64-cpu.tar.gz),
-[install.sh](https://github.com/colt2822/nabi/releases/download/v0.4.0/install.sh) and
-[SHA256SUMS](https://github.com/colt2822/nabi/releases/download/v0.4.0/SHA256SUMS) into one directory.
+Download [the v0.4.1 CPU archive](https://github.com/colt2822/nabi/releases/download/v0.4.1/nabi-v0.4.1-linux-x86_64-cpu.tar.gz),
+[install.sh](https://github.com/colt2822/nabi/releases/download/v0.4.1/install.sh) and
+[SHA256SUMS](https://github.com/colt2822/nabi/releases/download/v0.4.1/SHA256SUMS) into one directory.
 The installer checks the archive before unpacking. It also works inside an already extracted release.
 Installation requires no network, compiler, toolkit or root access.
 
@@ -473,7 +503,7 @@ python3 tools/nabi_run.py --nabi model.nabi --chat --prompt 'Why is the sky blue
 ## Build release archives
 
 On a Linux x86-64 builder with GCC, zlib development headers, Python 3.10+ and GNU utilities,
-run `scripts/build_release.sh`. The default version comes from Git. Use `--version v0.4.0` and
+run `scripts/build_release.sh`. The default version comes from Git. Use `--version v0.4.1` and
 `--out-dir DIR` to override the name and `dist/` destination. Build on the oldest glibc you
 intend to support. For repeat builds use the same toolchain, source and `SOURCE_DATE_EPOCH`
 (defaults to the last commit time).
@@ -513,6 +543,6 @@ run `NABI_GPU=0 NVCC=nvcc NABI_Q4_ARCH=sm_89 make test_nabi_qwen4_ops.run`.
 
 ## License
 
-The code is under the [MIT license](LICENSE). The Qwen3 and [Qwen4 weights](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit/blob/main/LICENSE) are distributed separately under Apache 2.0.
+The code is under the [MIT license](LICENSE). The Qwen3 and [Qwen4 weights](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit/blob/main/LICENSE) are distributed separately under Apache 2.0.
 
 Need custom 3.25-bit quantization or air-gapped local inference? Email Colt@elyraon.com.co.

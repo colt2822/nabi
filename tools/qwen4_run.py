@@ -12,6 +12,7 @@
 --spec: off, mtp (a token of the draft layer per pass), ngram (up to 3 tokens copied from the text), hybrid (both, up to 3).
 
 ENGINE..: --engine PROGRAM --nabi FILE --ngram FILE [--prewarm-ngram] [--rows FILE] [--max-seq N] [--kv pro-q4|fp32]
+          [--prefill-chunk N] [--prefill-math gemm|int]
 
 By default the runner uses a 524,288-position centered Q4 KV cache with INT8
 index keys. --kv fp32 keeps the original reference path (default 8,192).
@@ -48,6 +49,10 @@ class Engine:
             cmd.extend(["--keep-cached", "1"])
         if getattr(a, "prewarm_ngram", False):
             cmd += ["--prewarm-ngram", "1"]
+        if getattr(a, "prefill_chunk", None) is not None:
+            cmd += ["--prefill-chunk", str(a.prefill_chunk)]
+        if getattr(a, "prefill_math", None):
+            cmd += ["--prefill-math", a.prefill_math]
         env = os.environ.copy()
         env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         env.setdefault("CUDA_VISIBLE_DEVICES", "0")
@@ -417,6 +422,8 @@ def main():
         q.add_argument("--max-seq", type=int, help="capacity including decode (default 524288, or 8192 with --kv fp32)")
         q.add_argument("--kv", choices=("pro-q4", "fp32"), default="pro-q4")
         q.add_argument("--flow", type=int, choices=(0, 1), default=1, help="0: a launch per role of the fused kernels")
+        q.add_argument("--prefill-chunk", type=int, help="prompt tokens per pass, a multiple of 32 up to 2048; 0: passes of 32, the bits of decoding")
+        q.add_argument("--prefill-math", choices=("gemm", "int"), help="dense projections of a chunk: cuBLAS with binary16, or the INT8 kernels")
         q.add_argument("--out")
     for n in ("chat", "probes"):
         cs[n].add_argument("--tokenizer", required=True)

@@ -90,7 +90,7 @@ import nabi_run as nr  # noqa: E402
 import nabi_webui  # noqa: E402
 
 MAX_BODY = 16 << 20
-OLLAMA_VERSION = "0.4.0-nabi"
+OLLAMA_VERSION = "0.4.1-nabi"
 PAGE = nr.PAGE_TOKENS
 THINK, END_THINK, CALL, END_CALL = nr.THINK, nr.END_THINK, "<tool_call>", "</tool_call>"
 ENDS = ("<|im_end|>", "<|endoftext|>")

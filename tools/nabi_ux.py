@@ -44,6 +44,12 @@ QWEN4_FILES = {
     "tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
 }
 
+# 65% of the routed experts at 3.25 bits instead of 25%. The host table and the tokenizer are the same files.
+QWEN4_29_FILES = {
+    "qwen4_35b_a3b_65_35.nabi": "ddba08fbf246eec58d4dc37988afe92eb98d6ba3877d0a041ee33ebb6e6eee0b",
+    **{name: sha for name, sha in QWEN4_FILES.items() if not name.endswith(".nabi")},
+}
+
 # size_gb: the download. device_gb: GPU memory with the default KV cache.
 # repo None: there is no public file yet, so the model can be listed but not pulled.
 MODELS = {
@@ -57,6 +63,8 @@ MODELS = {
                           size="12.68 GB", size_gb=12.68, device_gb=12.76, sha256=None),
     "qwen4-35b-a3b": dict(name="Qwen4-35B-A3B, mixed 2.25/3.25-bit MoE", repo="colt2822/Qwen4-35B-A3B-NABI-2.25bit",
                           size="23.96 GB", size_gb=23.96, device_gb=16.57, v5=QWEN4_FILES),
+    "qwen4-35b-a3b-2.9bit": dict(name="Qwen4-35B-A3B, 65% of experts at 3.25 bits", repo="colt2822/Qwen4-35B-A3B-NABI-2.9bit",
+                                 size="25.57 GB", size_gb=25.57, device_gb=19.71, v5=QWEN4_29_FILES),
 }
 
 # Compute capabilities that the default `make cuda-engine` has code for: sm_61 and sm_86 also run on later minor versions.
@@ -259,7 +267,7 @@ def cmd_doctor(a):
         what = {"gpu": "fits the GPU", "cpu": "fits in RAM, runs on the CPU", None: "too big for this machine"}[m["runs_on"]]
         if "v5" in MODELS[m["alias"]]:
             what = "standalone CUDA runner, see docs/QWEN4_NABI_V5.md"
-        print(f"  {m['alias']:15} {m['size']:>13}  {what if m['published'] else 'not published yet'}")
+        print(f"  {m['alias']:20} {m['size']:>13}  {what if m['published'] else 'not published yet'}")
     for f in r["fixes"]:
         print("\n" + two_lines(f["problem"], f["fix"]))
     if r["ready"]:
@@ -349,9 +357,16 @@ def nabi_file(folder):
     return files[0] if files else None
 
 
+def qwen4_sidecar(path):
+    """The n-gram table next to a v5 file. The 65/35 model uses the table of the 25/75 one, under its name."""
+    same = path.with_suffix(".ngram_q4")
+    tables = sorted(path.parent.glob("*.ngram_q4"))
+    return tables[0] if not same.is_file() and len(tables) == 1 else same
+
+
 def qwen4_command(path):
     return shlex.join(["python3", "tools/qwen4_run.py", "chat", "--engine", "build/nabi_qwen4_cuda",
-                       "--nabi", str(path), "--ngram", str(path.with_suffix(".ngram_q4")),
+                       "--nabi", str(path), "--ngram", str(qwen4_sidecar(path)),
                        "--tokenizer", str(path.parent / "tokenizer.json"), "--prewarm-ngram", "--prompt", "Hello"])
 
 
@@ -423,7 +438,7 @@ def cmd_list(a):
     for alias, m in MODELS.items():
         if alias not in have:
             note = " (standalone CUDA runner)" if "v5" in m else ""
-            print(f"  {alias:15} {m['size']:>13}  {'nabi pull ' + alias if m['repo'] else 'not published yet'}{note}")
+            print(f"  {alias:20} {m['size']:>13}  {'nabi pull ' + alias if m['repo'] else 'not published yet'}{note}")
     return 0
 
 

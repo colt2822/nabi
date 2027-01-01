@@ -39,13 +39,15 @@ nabi-cuda: nabi cuda-engine
 # Standalone Qwen4 v5 runner. Build for one card at a time, e.g. QWEN4_ARCH=89 for RTX 4090.
 QWEN4_ARCH  ?= 86
 QWEN4_FLAGS ?= $(if $(filter 61,$(QWEN4_ARCH)),-DNABI_QWEN4_SM61)
-QWEN4_HEADERS := src/nabi_qwen4_prokv.cuh src/nabi_qwen4_ops.cuh src/nabi_qwen4_moe_fast.cuh \
+# Prompts in chunks use cuBLAS and tensor cores; the sm_61 build has neither.
+QWEN4_LIBS  = $(if $(findstring NABI_QWEN4_SM61,$(QWEN4_FLAGS)),,-lcublas)
+QWEN4_HEADERS := src/nabi_qwen4_prefill.cuh src/nabi_qwen4_prokv.cuh src/nabi_qwen4_ops.cuh src/nabi_qwen4_moe_fast.cuh \
                  src/nabi_225bit_cuda.cuh src/nabi3_cuda_ops.cuh src/nabi_cuda_ops.cuh
 qwen4-cuda: $(BUILD)/nabi_qwen4_cuda
 
 $(BUILD)/nabi_qwen4_cuda: src/nabi_qwen4_cuda.cu $(QWEN4_HEADERS) $(HEADERS) Makefile | $(BUILD)
 	$(NVCC) -std=c++17 -O3 -gencode arch=compute_$(QWEN4_ARCH),code=sm_$(QWEN4_ARCH) \
-	    $(QWEN4_FLAGS) $(QWEN4_CC) -Iinclude $< -lz -o $@
+	    $(QWEN4_FLAGS) $(QWEN4_CC) -Iinclude $< -lz $(QWEN4_LIBS) -o $@
 
 $(BUILD)/cuda_%.o: src/nabi_%.c $(HEADERS) Makefile | $(BUILD)
 	$(CC) $(BASE) $(CFLAGS) -fPIC -c $< -o $@

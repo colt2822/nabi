@@ -1,8 +1,8 @@
 # `.nabi` version 5: Qwen4-35B-A3B
 
-The [NaBi Qwen4 model](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit)
-is a text-only conversion of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8).
-It has a separate CUDA executable, `build/nabi_qwen4_cuda`, and a Python launcher, `tools/qwen4_run.py`.
+The NaBi Qwen4 models ([2.9 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit), [2.25 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit))
+are text-only conversions of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8).
+They have a separate CUDA executable, `build/nabi_qwen4_cuda`, and a Python launcher, `tools/qwen4_run.py`.
 Use these for v5. The general-purpose CLI, inspector, web server and CPU binary release handle earlier formats.
 
 ## Build and run
@@ -17,25 +17,25 @@ RTX builds used the following settings for the measured runs.
 | RTX 4090 | 89 | 12.4 |
 | RTX 5090 | 120 | 12.8 |
 
-Run these commands from the [NaBi v0.4.0 source tree](https://github.com/colt2822/nabi/tree/v0.4.0).
+Run these commands from the [NaBi v0.4.1 source tree](https://github.com/colt2822/nabi/tree/v0.4.1).
 The example builds for the RTX 4090. Use `-B` when changing cards to rebuild the executable.
 
 ```bash
 make -B qwen4-cuda QWEN4_ARCH=89
 python3 -m pip install numpy tokenizers huggingface_hub
-hf download colt2822/Qwen4-35B-A3B-NABI-2.25bit --local-dir models/qwen4
+hf download colt2822/Qwen4-35B-A3B-NABI-2.9bit --local-dir models/qwen4
 (cd models/qwen4 && sha256sum -c SHA256SUMS)
-M=models/qwen4/qwen4_35b_a3b_25_75
-ENGINE=(--engine build/nabi_qwen4_cuda --nabi "$M.nabi" --ngram "$M.ngram_q4"
+M=models/qwen4
+ENGINE=(--engine build/nabi_qwen4_cuda --nabi $M/qwen4_35b_a3b_65_35.nabi --ngram $M/qwen4_35b_a3b_25_75.ngram_q4
         --prewarm-ngram --kv pro-q4 --max-seq 524288)
 python3 tools/qwen4_run.py chat "${ENGINE[@]}" --tokenizer models/qwen4/tokenizer.json \
   --spec hybrid --tokens 128 --prompt "What is the capital of France?"
 ```
 
 The default GPU is 0. To select another, set `CUDA_VISIBLE_DEVICES` before running Python.
-Use the same tokenizer and both weight files from one revision. Allow about 24 GB of disk
+Use the same tokenizer and both weight files from one revision. Allow about 26 GB of disk
 space and enough host RAM for the 10.56 GB sidecar, the token embeddings and the OS.
-At 512K the measured peak reached 16,408 MiB, so leave GPU memory headroom. A shorter
+At 512K the measured peak on an RTX 4090 was 18,797 MiB (16,912 MiB for the 2.25-bit model), so leave GPU memory headroom. A shorter
 `--max-seq` reduces the cache allocation. The 512K limit includes generated tokens.
 
 ## Measure decode and check the output
@@ -66,7 +66,7 @@ generated Python with the current user's privileges. Only use it in an isolated,
 
 ### Scope of the 512K measurements
 
-The [README results](../README.md#qwen4-35b-a3b-at-512k) come from the December 31, 2026
+The [v0.4.0 results for three cards](../README.md#v040-measurements-at-512k-on-three-cards) come from the December 31, 2026
 RunPod sessions with the runner at `28ad16d`. Each card ran the same single prompt once
 per mode with a prewarmed Q4 sidecar. The 3090 ran at lower clocks in both draft modes.
 At 12, 64 and 2,040 prompt tokens the three cards matched the P40 logit hashes for
@@ -112,7 +112,7 @@ Names are those of the checkpoint without `model.language_model.`. New dtypes: 9
 **Panel order.** 3.25-bit panels follow `panel3` in `nabi3_cuda_ops.cuh`, including inside
 `mlp.bank`. The exporter reordered the intermediate training panels for CUDA. The 2.25-bit
 panels keep their original order. Each of the 40 backbone layers has 192 routed experts at
-2.25 bits and 64 at 3.25 bits. The shared expert uses 3.25 bits.
+2.25 bits and 64 at 3.25 bits in the 2.25-bit model (`25_75`), or 90 and 166 in the 2.9-bit model (`65_35`). The shared expert uses 3.25 bits.
 
 **Draft layer.** The exporter fitted its matrices to 3.25 bits in closed form, without calibration.
 
@@ -143,7 +143,7 @@ The table occupies 10.56 GB of host storage. A `--rows` file has BF16 values and
 
 To verify the released model, run `sha256sum -c SHA256SUMS` in the download directory.
 To check the sidecar's internal CRCs separately, run
-`python3 tools/qwen4_quantize_ngram.py --verify "$M.ngram_q4"` from the source directory.
+`python3 tools/qwen4_quantize_ngram.py --verify $M/qwen4_35b_a3b_25_75.ngram_q4` from the source directory.
 
 ## Running with the INT4 sidecar
 
@@ -158,3 +158,16 @@ Both capacities include prompt and decode.
 For `chat` and `probes`, `--spec hybrid` proposes up to three tokens from the draft layer or earlier text and verifies
 them against the greedy decoder. `speed --spec off hybrid` compares those two modes on the same prefixes.
 `wall_tok_s` includes graph capture and n-gram reads. Prefill produces the first token and is timed separately.
+
+### Prompts in chunks
+
+Builds for `QWEN4_ARCH` 86, 89 and 120, which link cuBLAS, read a prompt of more than 32 tokens in chunks of
+1,024. This needs the PRO-Q4 cache and about 0.7 GB of work space. On an RTX 4090 it reads 64K tokens at about 8,200 tok/s
+and 512K at about 6,600; passes of 32 reach about 1,000. Decoding runs the same kernels as before.
+
+- `--prefill-chunk N` sets the chunk, a multiple of 32 up to 2,048. `--prefill-chunk 0` goes back to passes of 32.
+- `--prefill-math int` computes the dense projections with the INT8 kernels instead of `cublasGemmEx`. It is slower.
+
+**The logits after a chunked prompt are not the bits of passes of 32.** Binary16 products and another order of sums change the
+last digits, and INT8 activations, routing and group selection amplify that. Changing the embeddings by 0.01% has an effect
+of the same size. Use `--prefill-chunk 0` where bits must match, for example against a P40, whose build has no chunks.
