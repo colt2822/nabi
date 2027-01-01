@@ -5,6 +5,7 @@
     nabi pull qwen3-14b              download and verify a model; Qwen4 has tags: qwen4-35b:2.9bit (default), :2.25bit
     nabi run qwen3-14b               chat; add a prompt for one answer
     nabi serve qwen3-14b             Web UI, OpenAI and Ollama APIs
+    nabi setup cline --check         settings for Cursor, Cline, Aider or OpenClaw
     nabi bench qwen3-14b             speed, power and file check
     nabi list, nabi rm qwen3-14b     downloaded models
 
@@ -32,6 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nabi_qwen4 as q4  # noqa: E402
+import nabi_setup  # noqa: E402
 from nabi_pull import (INCOMPLETE, MODELS, QWEN4_29_FILES, QWEN4_FILES, UxError, canonical, cmd_list, cmd_pull, cmd_rm,  # noqa: E402,F401
                        folder_name, installed, model_path, models_dir, nabi_file, resolve_model, say, two_lines)
 
@@ -841,6 +843,7 @@ def parse_args(argv):
     command("list", cmd_list, "downloaded and available models")
     p = command("rm", cmd_rm, "delete a downloaded model")
     p.add_argument("alias", metavar="MODEL")
+    nabi_setup.add_options(command("setup", nabi_setup.cmd_setup, "print client settings for a NaBi server"))
 
     run = command("run", cmd_run, "chat with a model, or answer one prompt")
     serve = command("serve", cmd_serve, "serve a model over HTTP")

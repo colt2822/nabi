@@ -168,6 +168,10 @@ class Served(http.Http):
         history[1]["tool_calls"][0]["function"]["arguments"] = "[1]"
         self.assertIn("must be a JSON object", self.chat(*history, status=400))
 
+    def test_setup_tool_probe(self):
+        url = "http://127.0.0.1:%d/v1" % self.server.server_port
+        ux.nabi_setup.probe(url, None, "qwen4-35b:2.9bit", tools=True)
+
     def test_streamed_tool_call(self):
         _, text = self.call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "two"}], "tools": [WEATHER], "stream": True})
         chunks = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]

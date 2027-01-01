@@ -84,6 +84,9 @@ class Release(Case):
         self.assertTrue(doctor["ready"])
         self.assertFalse(doctor["build"]["compiler"])
         self.assertTrue(self.isolated(nabi, "bench", "--mock")["verification"]["ok"])
+        self.assertEqual(self.isolated(nabi, "setup", "aider")["model"], "openai/qwen4-35b:2.9bit")
+        self.command(sys.executable, "-B", root / "tools/nabi_bakeoff.py", "--mock", "--contexts", "4K", "--out", "demo")
+        self.assertEqual(json.loads((self.tmp / "demo.json").read_text())["mode"], "mock")
         model = self.tmp / "tiny.nabi"
         e2e.write_model(model, e2e.fmt.P3250, dict(e2e.DIMS, vocab=320))
         (self.tmp / "tokenizer.json").write_text(json.dumps(e2e.toy.train(20)))

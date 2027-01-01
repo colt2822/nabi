@@ -5,36 +5,113 @@
   </picture>
 </p>
 
-NaBi runs quantized language models on a single machine. [v0.4.1](https://github.com/colt2822/nabi/releases/tag/v0.4.1)
-includes the Qwen3 CPU and CUDA engines, a local chat page and a standalone CUDA runner for
-[Qwen4-35B-A3B](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit).
+# Qwen4-35B-A3B at 512K on one 24 GB GPU
 
-## Qwen4-35B-A3B: fast prefill and a 2.9-bit model
+NaBi runs quantized language models locally. On **one RTX 4090**, the
+[2.9-bit Qwen4-35B-A3B](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit)
+runner read **523,776 tokens in 80.3 seconds** and decoded at **174 tokens/s
+without drafts**. That leaves 512 output tokens in the 524,288-position
+window. On HumanEval the same pack solved **146/164** problems (89.0%).
 
-v0.4.1 reads long prompts in chunks of 1,024 tokens. On one RTX 4090 that is **8,700 tokens/s at 4K and
-6,596 at 512K** with the 2.25-bit model, 6.8 to 8.1 times as fast as v0.4.0. A 512K prompt takes 79 seconds instead
-of 9 minutes. Decode speed is unchanged.
+Use it for a large repository or document that needs to stay in one
+conversation. Keep Ollama for your model library and point your coding
+client at NaBi when you need the longer context. The engine is MIT licensed.
+Public weights are free. [Custom calibration and private deployments](mailto:Colt@elyraon.com.co)
+are available separately.
 
-The new [2.9-bit model](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit) keeps 65% of the routed experts at 3.25 bits instead of 25%.
-It solves **146 of 164 HumanEval problems (89.0%)**. The 2.25-bit model solved 139 (84.8%).
+[Run on a 4090](#run-qwen4-on-one-gpu) · [Connect a coding client](docs/CLIENTS.md) ·
+[Reproduce the comparison](docs/BAKEOFF.md) · [Qwen3 on CPU or CUDA](#qwen3-quickstart)
 
-| RTX 4090, 2.9-bit model | 4K | 64K | 256K | 512K |
+## Run Qwen4 on one GPU
+
+Use **this source checkout** on Linux with Python 3.10+, a C++17 compiler, Make,
+zlib headers and a CUDA toolkit. The [v0.4.1 release](https://github.com/colt2822/nabi/releases/tag/v0.4.1)
+has the standalone Qwen4 runner. The unified commands below require the newer
+source. The CPU archive does not include the Qwen4 executable.
+
+```bash
+# RTX 4090. Use 86 for a 3090 or 120 for a 5090 (CUDA 12.8+).
+make -B qwen4-cuda QWEN4_ARCH=89
+python3 -m pip install -U huggingface_hub
+./bin/nabi pull qwen4-35b:2.9bit     # verifies weights, n-gram table and tokenizer
+./bin/nabi serve qwen4-35b --ctx 524288 --kv pro-q4 --no-think
+```
+
+Allow about **26 GB on disk** and preferably **32 GB or more of host RAM**.
+The 10.56 GB n-gram table and token embeddings use host memory. Reads from
+disk can stall decoding. A 16 GB GPU cannot hold the 2.9-bit model at 512K.
+Omit `--ctx` to let the launcher choose a window that fits.
+
+Open [the chat page](http://127.0.0.1:8080/) or run one of these from a
+second terminal. The default OpenAI base is `http://127.0.0.1:8080/v1`.
+
+```bash
+./bin/nabi setup cline --check-tools
+./bin/nabi setup aider --check --output nabi.aider.yml
+./bin/nabi setup openclaw --check-tools --output nabi.openclaw.json
+./bin/nabi setup cursor --base-url https://your-gateway.example/v1
+```
+
+[Client setup](docs/CLIENTS.md) covers credentials, timeouts and Cursor's
+hosted requests, which need a reachable HTTPS endpoint. **The Qwen4 server
+handles one request at a time and decodes one token per pass.** The speed
+table measures the standalone runner. Server throughput on this GPU remains
+unverified.
+
+## Qwen4 speed and coding quality
+
+| RTX 4090, 2.9-bit, PRO-Q4 | 4K | 64K | 256K | 512K |
 |---|---:|---:|---:|---:|
 | Prefill, tokens/s | 8,589 | 8,082 | 7,307 | 6,521 |
-| Decode, no drafts, tokens/s | 191 | 189 | 182 | 174 |
-| Decode, hybrid drafts, tokens/s | 288 | 265 | 264 | 287 |
+| Plain decode, tokens/s | 190.8 | 189.2 | 182.3 | 173.7 |
+| Hybrid decode, tokens/s | 288.1 | 265.4 | 264.1 | 286.8 |
 
-The 4K and 64K figures are medians of three runs, the others single runs, on WikiText with the PRO-Q4 KV cache allocated
-for 512K. Prefill is from the runs without drafts. Hybrid mode reads the prompt about 3 to 5% slower. Draft speed
-depends on the text. Drafts did not change any output token in these runs. The card peaked at 18,797 MiB, so a 512K context needs
-a 24 GB card. One 512K retrieval prompt returned all three codes.
+The v0.4.1 runner used WikiText, a prewarmed n-gram table, 1,024-token
+prefill chunks and a 512K KV allocation. Short columns show medians of three
+runs, 256K and 512K one run each. Prefill is for plain decode. Hybrid drafts
+in `tools/qwen4_run.py` matched the plain output here. They depend on the text.
+At 512K only 51% of output 8-grams were distinct, which favors copying.
 
-**About the HumanEval score.** One greedy attempt per problem, thinking off, 2,048 tokens at most. The two models differ on 15
-problems, 11 to 4 in favor of 2.9 bits (exact McNemar p = 0.12), so the gain is likely but not proven by this test. The 2.25-bit
-score used the v0.4.0 prefill. On the same prompts and grader llama.cpp solved 151 with a 2-bit GGUF and 153 with Q4_K_M.
+Whole-card peak was **18,432 MiB** in speed runs and **18,797 MiB** in a
+separate 512K retrieval run that recovered three of three codes. That tests
+recall on one prompt. [Qwen's native window](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+is 1,048,576 positions. NaBi's measured limit is **524,288**.
 
-**Chunked prefill changes the last digits of the logits,** so greedy text can differ from v0.4.0. `--prefill-chunk 0`
-restores the old path bit for bit and saves about 0.7 GB of GPU memory.
+| HumanEval, one greedy attempt, thinking off | Solved | pass@1 |
+|---|---:|---:|
+| NaBi 2.9-bit, fast prefill | 146/164 | 89.0% |
+| NaBi 2.25-bit, old prefill | 139/164 | 84.8% |
+| llama.cpp UD-IQ2_XXS | 151/164 | 92.1% |
+| llama.cpp UD-Q4_K_M | 153/164 | 93.3% |
+
+All used the same prompts and grader, 4,096 positions and up to 2,048 new
+tokens. The 2.9-bit result used greedy hybrid decoding. The other three scores
+came from an earlier pod. The two NaBi runs differed on 15 tasks, 11 to 4
+in favor of 2.9 bits (exact McNemar p = 0.12). Both the weights and the
+prefill path changed. The GGUFs solved more tasks in these runs.
+
+On the earlier 4090, UD-Q4_K_M ran out of GPU memory at 256K and 512K. UD-IQ2_XXS
+reached 512K with q8 KV. The [same-pod benchmark](docs/BAKEOFF.md) compares
+current builds of NaBi, llama.cpp and ExLlamaV3 (EXL3) on identical token
+IDs and records out-of-memory results separately.
+
+### Qwen4 packs and runner
+
+| Name | Routed experts at 3.25 bits | Download | GPU memory at 512K, PRO-Q4 |
+|---|---:|---:|---:|
+| `qwen4-35b:2.9bit`, `qwen4-35b` | 65% | 25.57 GB | 19.71 GB |
+| `qwen4-35b:2.25bit` | 25% | 23.96 GB | 17.73 GB |
+| `qwen4-35b:3.25bit` | 100% | reserved, unpublished | |
+
+For terminal chat run `./bin/nabi run qwen4-35b` after stopping the server.
+The old names `qwen4-35b-a3b` (2.25 bits) and `qwen4-35b-a3b-2.9bit` still
+work. `--kv pro-q8` uses 2.4 GiB more at 512K and scored 145/164 on HumanEval.
+
+With 2.25 bits on a 4090, chunked prefill raised 512K throughput to 6,596
+tokens/s (79 seconds, previously 9 minutes). It can change the last digits
+of logits and occasionally the decoded text. The [standalone runner guide](docs/QWEN4_NABI_V5.md)
+covers hybrid generation, token files and `--prefill-chunk 0` for the older
+path, which saves about 0.7 GB of GPU memory.
 
 ### v0.4.0 measurements at 512K on three cards
 
@@ -59,52 +136,6 @@ card. Draft acceptance varies with the text. † The 3090 ran at reduced clocks 
 The 4090 recovered all three codes in one 512K retrieval prompt. The separate kernel comparison
 suite had unresolved reference or driver issues on these RTX hosts. See the
 [runner guide and measurement details](docs/QWEN4_NABI_V5.md) for the commands and limitations.
-
-### Run Qwen4 on one GPU
-
-Use the [v0.4.1 source](https://github.com/colt2822/nabi/tree/v0.4.1) on Linux with a C++17 compiler,
-Make, zlib development headers, Python 3.10+ and CUDA. The Qwen4 executable is built separately
-from the Qwen3 CLI, server and CPU release archive. From the source directory, set `QWEN4_ARCH`
-to `86` for the RTX 3090, `89` for the 4090 or `120` for the 5090 (CUDA 12.8 or later).
-
-```bash
-make -B qwen4-cuda QWEN4_ARCH=89
-python3 -m pip install numpy tokenizers huggingface_hub
-hf download colt2822/Qwen4-35B-A3B-NABI-2.9bit --local-dir models/qwen4
-(cd models/qwen4 && sha256sum -c SHA256SUMS)
-M=models/qwen4
-python3 tools/qwen4_run.py chat --engine build/nabi_qwen4_cuda \
-  --nabi $M/qwen4_35b_a3b_65_35.nabi --ngram $M/qwen4_35b_a3b_25_75.ngram_q4 --tokenizer $M/tokenizer.json \
-  --kv pro-q4 --prewarm-ngram --max-seq 524288 --spec hybrid \
-  --prompt "What is the capital of France?"
-```
-
-The launcher defaults to GPU 0 and respects `CUDA_VISIBLE_DEVICES`. The download is about 26 GB.
-The 10.56 GB n-gram table stays in host memory when enough RAM is available. Reduce `--max-seq`
-to save GPU memory. The limit counts both prompt and output tokens.
-
-### Qwen4 in `nabi run` and `nabi serve`
-
-After `make -B qwen4-cuda QWEN4_ARCH=89`, the ordinary commands work with Qwen4 too. They need no Python packages
-besides the Hugging Face downloader.
-
-```bash
-./bin/nabi pull qwen4-35b            # the default tag, qwen4-35b:2.9bit; checks the SHA-256 of every file
-./bin/nabi run qwen4-35b "Why is the sky blue?"
-./bin/nabi serve qwen4-35b --kv pro-q8 --ctx 131072
-```
-
-| Name | Experts at 3.25 bits | Download | GPU memory at 512K, PRO-Q4 |
-|---|---:|---:|---:|
-| `qwen4-35b:2.9bit`, `qwen4-35b` | 65% | 25.57 GB | 19.71 GB |
-| `qwen4-35b:2.25bit` | 25% | 23.96 GB | 17.73 GB |
-| `qwen4-35b:3.25bit` | 100% | reserved, not made yet | |
-
-The names of v0.4, `qwen4-35b-a3b` (2.25 bits) and `qwen4-35b-a3b-2.9bit`, still work and use the same folders.
-`--kv pro-q8` stores keys and values with 8 bits and takes 2.4 GiB more at 512K; on HumanEval it scored like PRO-Q4 (145 and 146 of 164).
-Without `--ctx` the launcher takes the longest context that fits the card.
-
-**The server decodes one token per pass.** The hybrid drafts above need greedy decoding and are only in `tools/qwen4_run.py`.
 
 ## Qwen3 on CPU and CUDA
 
@@ -198,6 +229,7 @@ For inference from a checkout, build with `make -j2 nabi` (CPU) or `make -j2 nab
 | `./bin/nabi list` | Show installed models, incomplete downloads and available aliases. |
 | `./bin/nabi run qwen3-14b` | Chat in the terminal. Append a quoted prompt for one reply, or pipe text to stdin. |
 | `./bin/nabi serve qwen3-14b` | Start the Web UI and both APIs on one port. Set `--port` to change it. |
+| `./bin/nabi setup cline --check` | [Configure Cursor, Cline, Aider or OpenClaw](docs/CLIENTS.md) and verify the endpoint. |
 | `./bin/nabi bench qwen3-14b --json` | Measure greedy prefill and decode, sample GPU power when available, and report file checks. |
 | `./bin/nabi rm qwen3-14b` | Delete that alias and its files from the local store. |
 
@@ -441,6 +473,9 @@ mounts are incompatible with PRO-KV. The first save or load on an engine also ha
 
 ## Compare local inference servers
 
+For the Qwen4 **4K to 512K ladder and HumanEval** on NaBi, llama.cpp and EXL3, use
+[`tools/nabi_bakeoff.py`](docs/BAKEOFF.md). The streaming client below measures existing HTTP servers.
+
 Run the standard-library-only client from the checkout or an unpacked release.
 
 ```bash
@@ -560,6 +595,8 @@ run `NABI_GPU=0 NVCC=nvcc NABI_Q4_ARCH=sm_89 make test_nabi_qwen4_ops.run`.
 | `tools/nabi_run.py` | Run one prompt |
 | `tools/qwen4_run.py`, `src/nabi_qwen4_cuda.cu` | Standalone [Qwen4 v5](docs/QWEN4_NABI_V5.md) text runner and benchmarks |
 | `bin/nabi`, `tools/nabi_ux.py` | Chat, serving and benchmarks |
+| `tools/nabi_setup.py` | Client configuration and live API checks |
+| `tools/nabi_bakeoff.py` | Same-pod Qwen4 benchmarks and receipts |
 | `tools/nabi_pull.py` | Model names and tags, download, verification |
 | `tools/nabi_qwen4.py`, `src/nabi_qwen4_session.h` | Qwen4 behind the server: chat format, tool calls, conversations |
 | `tools/nabi_serve.py`, `tools/nabi_webui.py` | OpenAI and Ollama endpoints, built-in chat page |
