@@ -22,6 +22,8 @@
  *                                   Goes on from what it has of this prompt. CUT: positions worth returning to, such as the
  *                                   end of a message. LOGITS: file for the FP32 logits of the last token, or -
  *     next ID LOGITS                feeds one token. Both answer with the most likely next token
+ *     warm-save FILE                persist the current PRO-KV prefix and recurrent state
+ *     warm-load IDS FILE            restore a prefix and write its token IDs to IDS
  *     forget                        the next `open` reads its whole prompt. So do the commands below
  *     cold                          a 2.25-bit expert of every layer: nabi_225bit_cuda.cuh against the kernel of the engine
  *
@@ -42,6 +44,7 @@
 #include "nabi_225bit_cuda.cuh"
 #include "nabi_block.h"
 #include "nabi_qwen4_session.h"
+#include "nabi_qwen4_warm.h"
 #if !defined(NABI_QWEN4_SM61)
 #include "nabi_qwen4_prefill.cuh"
 #define NABI_QWEN4_BULK 1
@@ -1500,6 +1503,15 @@ struct engine {
     /* Keys and values stay where they are: a later token overwrites its position, as after a rejected draft. What no position
      * keeps is copied to the host: the DeltaNet states, the history of the convolutions and the ring of index keys, 64 MB. */
     struct saved { int pos; int32_t before[2]; std::vector<uint8_t> bytes; };
+    template <class F> void each_cache(int n, F f) {
+        for (int i = 0; i < 40; i++) if (L[i].full) { // the server never uses the draft layer
+            const auto &c = L[i].cache;
+            f(c.mean, Q4_KV_WIDTH * sizeof(float));
+            f(c.calib, Q4_CALIB * Q4_KV_WIDTH * sizeof(__half));
+            f(c.kv.data, q4_pro_bytes(n, quant));
+            f(c.pool, q4_pool_bytes(n));
+        }
+    }
     template <class F> void each_state(int past, F f) {
         for (int i = 0; i < 40; i++) {
             const layer &l = L[i];
@@ -1895,6 +1907,22 @@ int main(int argc, char **argv) {
         else if (what == "match") {
             REQUIRE(in >> file, "match FILE");
             printf("{\"cached\": %zu}\n", session.match(read_ids(file)).from);
+        } else if (what == "warm-save" || what == "warm-load") {
+            const bool reading = what == "warm-load";
+            if (reading) REQUIRE(in >> out, "warm-load IDS FILE");
+            REQUIRE(std::getline(in >> std::ws, file) && !file.empty(), "expected a snapshot path");
+            FILE *fp = fopen(file.c_str(), reading ? "rb" : "wbx");
+            REQUIRE(fp, "cannot open the warm snapshot");
+            bool ok = qwen4_warm(fp, reading, E, session, [=](void *dst, const void *src, size_t n) {
+                CHECK(cudaMemcpy(dst, src, n, reading ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost));
+            });
+            REQUIRE(fclose(fp) == 0 && ok, "invalid or incomplete warm snapshot");
+            if (reading) {
+                fp = fopen(out.c_str(), "wb");
+                REQUIRE(fp && fwrite(session.fed.data(), sizeof(int32_t), session.fed.size(), fp) == session.fed.size()
+                        && fclose(fp) == 0, "cannot write the restored prefix IDs");
+            }
+            printf("{\"cached\": %zu}\n", session.fed.size());
         } else if (what == "open") {
             REQUIRE(in >> file >> out, "open FILE LOGITS [CUT ..]");
             const std::vector<int32_t> ids = read_ids(file);

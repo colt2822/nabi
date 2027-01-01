@@ -49,8 +49,11 @@ class Release(Case):
         cls.placeholder = Path(tmp.name) / "fixture.so"
         subprocess.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", "-x", "c", "-", "-o", cls.placeholder],
                        input=b"void nabi_cuda_create(void) {}\n", check=True)
+        cls.runner = Path(tmp.name) / "fixture-runner"
+        subprocess.run([os.environ.get("CC", "cc"), "-x", "c", "-", "-o", cls.runner],
+                       input=b"int main(void) { return 0; }\n", check=True)
         p = subprocess.run([ROOT / "scripts/build_release.sh", "--version", "test-1", "--out-dir", cls.dist,
-                            "--cuda-lib", cls.placeholder],
+                            "--cuda-lib", cls.placeholder, "--qwen4-bin", cls.runner],
                            env=env, capture_output=True, text=True, timeout=180)
         if p.returncode:
             raise AssertionError(p.stdout + p.stderr)
@@ -142,12 +145,59 @@ class Release(Case):
         self.command(self.dist / "install.sh", env=env)
         cpu = link.resolve()
         self.assertFalse((cpu.parents[1] / "build/libnabi_cuda.so").exists())
+        self.assertFalse((cpu.parents[1] / "build/nabi_qwen4_cuda").exists())
         self.command(self.dist / "install.sh", "--cuda", env=env)
         self.assertEqual((link.resolve().parents[1] / "build/libnabi_cuda.so").read_bytes(), self.placeholder.read_bytes())
+        self.assertEqual((link.resolve().parents[1] / "build/nabi_qwen4_cuda").read_bytes(), self.runner.read_bytes())
+        self.assertIn("MANIFEST", self.command(link, "warm", "--list", env=env).stdout)
         self.command(self.dist / "install.sh", env=env)
         self.assertEqual(link.resolve(), cpu)
         self.assertTrue(self.isolated(link, "doctor")["ready"])
         self.command(ROOT / "scripts/build_release.sh", "--cuda-lib", self.archive, "--out-dir", self.tmp, status=1)
+        self.command(ROOT / "scripts/build_release.sh", "--qwen4-bin", self.runner, "--out-dir", self.tmp, status=1)
+
+
+class DockerEntrypoint(Case):
+    """Run the actual entrypoint and model lookup against an isolated CLI stand-in."""
+
+    def setUp(self):
+        super().setUp()
+        kit = self.tmp / "release kit"
+        (kit / "bin").mkdir(parents=True)
+        (kit / "tools").mkdir()
+        shutil.copy(ROOT / "tools/nabi_pull.py", kit / "tools")
+        cli = kit / "bin/nabi"
+        cli.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        cli.chmod(0o755)
+        (self.tmp / "nabi").symlink_to(cli)
+        self.entry = ROOT / "scripts/docker-entrypoint.sh"
+        self.env = dict(PATH=f"{self.tmp}:{os.environ['PATH']}", HOME=str(self.tmp), NABI_HOME=str(self.tmp / ".nabi"))
+
+    def test_requires_key_before_pull_and_preserves_cli_arguments(self):
+        p = self.command(self.entry, "serve", env=self.env, status=2)
+        self.assertIn("NABI_API_KEY", p.stderr)
+        self.assertFalse(p.stdout)
+        args = ["run", "--mock", "two words"]
+        self.assertEqual(json.loads(self.command(self.entry, *args, env=self.env).stdout), args)
+
+    def test_startup_resumes_an_incomplete_model_and_starts_offline_when_ready(self):
+        self.env.update(NABI_MODEL="qwen4-35b:2.9bit", NABI_API_KEY="test-only", NABI_KV="pro-q4", NABI_CTX="524288", NABI_WARM="saved")
+        def start():
+            result = self.command(self.entry, "serve", env=self.env)
+            self.assertNotIn(self.env["NABI_API_KEY"], result.stdout + result.stderr)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+        alias = self.env["NABI_MODEL"]
+        pull = ["pull", alias]
+        serve = ["serve", alias, "--backend", "cuda", "--host", "0.0.0.0", "--port", "8080", "--no-think",
+                 "--ctx", "524288", "--kv", "pro-q4", "--warm", "saved"]
+        self.assertEqual(start(), [pull, serve])
+        folder = Path(self.env["NABI_HOME"]) / "models" / ux.MODELS[alias]["folder"]
+        folder.mkdir(parents=True)
+        for name in ux.MODELS[alias]["v5"]:
+            (folder / name).touch()
+        self.assertEqual(start(), [serve])
+        (folder / ux.INCOMPLETE).touch()
+        self.assertEqual(start(), [pull, serve])
 
 
 class Service(Case):

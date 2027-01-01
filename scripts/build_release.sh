@@ -7,9 +7,10 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 out="$root/dist"
 version=
 cuda_lib=
+qwen4_bin=
 
 usage() {
-    echo "Usage: $0 [--version NAME] [--out-dir DIR] [--cuda-lib /path/to/libnabi_cuda.so]"
+    echo "Usage: $0 [--version NAME] [--out-dir DIR] [--cuda-lib /path/to/libnabi_cuda.so [--qwen4-bin /path/to/nabi_qwen4_cuda]]"
     echo "Build a CPU archive and, with a prebuilt library from the same revision, a CUDA archive."
 }
 while (($#)); do
@@ -17,6 +18,7 @@ while (($#)); do
         --version) version=${2:?missing version}; shift 2 ;;
         --out-dir) out=${2:?missing output directory}; shift 2 ;;
         --cuda-lib) cuda_lib=$(realpath -e -- "${2:?missing CUDA library}"); shift 2 ;;
+        --qwen4-bin) qwen4_bin=$(realpath -e -- "${2:?missing Qwen4 runner}"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -27,6 +29,14 @@ if [[ -n $cuda_lib ]]; then
     if ! readelf -h "$cuda_lib" | grep 'Machine:.*X86-64' >/dev/null ||
        ! nm -D --defined-only "$cuda_lib" | grep ' T nabi_cuda_create$' >/dev/null; then
         echo "Expected a Linux x86-64 libnabi_cuda.so exporting nabi_cuda_create." >&2
+        exit 1
+    fi
+fi
+if [[ -n $qwen4_bin ]]; then
+    if [[ -z $cuda_lib || ! -x $qwen4_bin ]] ||
+       ! readelf -h "$qwen4_bin" | grep 'Machine:.*X86-64' >/dev/null ||
+       ! readelf -l "$qwen4_bin" | grep 'INTERP' >/dev/null; then
+        echo "Expected --cuda-lib and a Linux x86-64 Qwen4 executable." >&2
         exit 1
     fi
 fi
@@ -60,8 +70,8 @@ install -m 755 bin/nabi "$stage/bin/"
 install -m 755 scripts/install.sh "$stage/"
 install -m 644 LICENSE README.md "$stage/"
 install -m 644 assets/nabi_wordmark{,_light}.svg "$stage/assets/"
-install -m 644 docs/NABI_V{3,4}_SPEC.md docs/QWEN4_NABI_V5.md docs/{CLIENTS,BAKEOFF}.md "$stage/docs/"
-install -m 644 tools/nabi_{arch,batch_scheduler,format,grammar,inspect,pull,qwen4,run,serve,setup,ux,webui}.py "$stage/tools/"
+install -m 644 docs/NABI_V{3,4}_SPEC.md docs/QWEN4_NABI_V5.md docs/{CLIENTS,BAKEOFF,RUNPOD_TEMPLATE}.md "$stage/docs/"
+install -m 644 tools/nabi_{arch,batch_scheduler,format,grammar,inspect,pull,qwen4,run,serve,setup,ux,warm,webui}.py "$stage/tools/"
 install -m 644 tools/nabi_bakeoff_{data,engines}.py tools/nabi_bakeoff_models.json tools/nabi_humaneval.py "$stage/tools/"
 install -m 755 tools/{nabi_bakeoff,nabi_bench_compare,qwen4_run}.py "$stage/tools/"
 install -m 644 deploy/{README.md,nabi-server@.service,8081.env.example,8082.env.example} "$stage/deploy/"
@@ -75,6 +85,9 @@ package() {
     echo "$name" > "$bundle/RELEASE"
     if [[ $1 == cuda ]]; then
         install -m 755 "$cuda_lib" "$bundle/build/libnabi_cuda.so"
+        if [[ -n $qwen4_bin ]]; then
+            install -m 755 "$qwen4_bin" "$bundle/build/nabi_qwen4_cuda"
+        fi
     fi
     (cd "$bundle" && find . -type f -print0 | sort -z | xargs -0 sha256sum > "$work/manifest")
     mv "$work/manifest" "$bundle/SHA256SUMS"

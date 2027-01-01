@@ -197,4 +197,22 @@ The chat format is that of `encoding_qwen4.py` in the original repository: the r
 OpenAI's `none`, `minimal`, `medium` become `off`, `low`, `high`), reasoning of earlier turns kept if the client sends `reasoning_content`, and
 tool calls as `<function=NAME><parameter=KEY>`. Defaults are temperature 1, top-p 0.95, top-k 20.
 
-Limits: one request at a time, a token per pass without drafts, no `--batch-scheduler` and no KV vault files.
+The server handles one request at a time and one token per decode pass. It does
+not support drafts, `--batch-scheduler` or the older `--kv-vault-*` file format.
+
+### Persistent prefixes
+
+`bin/nabi warm ./project --name code` prefills a separate reference message once.
+`bin/nabi serve --warm code` and `bin/nabi run qwen4-35b --warm code "What does this project do?"`
+restore it ahead of the per-request reasoning, tools and messages. Only
+`pro-q4` and `pro-q8` support this path. A server uses the version it opened
+until it exits. Rebuilding or removing that name leaves existing sessions intact.
+
+The runner's `warm-save FILE` writes the token history, the live mark (DeltaNet,
+convolution history and index rings), the centering means and calibration keys,
+the occupied PRO-KV pages and the pooled Q8 index. The draft layer is unused.
+`warm-load IDS FILE` reads those bytes into the matching allocations, restores
+the two preceding token IDs for the n-gram layer, writes the prefix IDs to
+`IDS` and pins the first mark. New requests can rewind to it after diverging.
+The manifest records the input file identities and a SHA-256 of the native file.
+Keep both files private. The state format is versioned in `src/nabi_qwen4_warm.h`.

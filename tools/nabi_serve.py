@@ -62,6 +62,7 @@ Other browser origins need --cors-origin, and without a key the server refuses H
 name this machine (DNS rebinding).
 """
 import argparse
+import contextlib
 import codecs
 import collections
 import copy
@@ -94,6 +95,7 @@ import nabi_format as fmt  # noqa: E402
 import nabi_grammar as ng  # noqa: E402
 import nabi_qwen4 as q4  # noqa: E402
 import nabi_run as nr  # noqa: E402
+import nabi_warm  # noqa: E402
 import nabi_webui  # noqa: E402
 
 MAX_BODY = 16 << 20
@@ -697,6 +699,7 @@ class Qwen4Backend(NabiBackend):
 
     def __init__(self, engine, tokenizer, model):
         self.engine, self.tok, self.model = engine, tokenizer, model
+        self.warm_ids = engine.prefix
         self.context, self.sampling = engine.info["max_seq"], load_sampler()
         # Tags of the chat format are text here; what the template alone may write is not.
         hidden = {i for s, i in tokenizer.special.items() if s.startswith("<|")}
@@ -720,7 +723,7 @@ class Qwen4Backend(NabiBackend):
         """cuts: positions at which a later prompt may leave this one."""
         if not self.engine.alive():  # one bad request must not end the service
             self.call(self.engine.start)
-        self.waiting, self.cuts = None, cuts
+        self.waiting, self.cuts = None, ([len(self.warm_ids), *cuts] if self.warm_ids else cuts)
         cached = self.call(self.engine.match, ids)
         self.history = list(ids[:cached])
         return cached
@@ -1254,6 +1257,10 @@ class Requests:
             value = body.get(key)
             if isinstance(value, bool) or value not in (None, 1):
                 raise ApiError(400, f"{key} must be 1", key)
+        # All chat, completion and Ollama requests see the same immutable prefix.
+        # Charge its tokens to the context even when reusing the native state.
+        if prefix := getattr(self.backend, "warm_ids", None):
+            ids = prefix + ids
         room = self.backend.context - len(ids) + 1  # the last new token is not decoded
         if room < 1:
             raise ApiError(400, f"the prompt has {len(ids)} tokens; the context holds {self.backend.context}",
@@ -1406,7 +1413,8 @@ class Requests:
         if new:
             # Where later prompts may differ: after the system messages, and after the last complete message.
             end = self.backend.tok.special[END_OF_TURN[chat_format]]
-            ends = [i + 1 for i, t in enumerate(ids) if t == end]
+            offset = len(job.ids) - len(ids)
+            ends = [offset + i + 1 for i, t in enumerate(ids) if t == end]
             system = next((i for i, m in enumerate(messages) if m["role"] != "system"), len(messages))
             job.cuts = sorted({ends[min(system, len(ends) - 1)], ends[-1]})
         if getattr(self.backend, "chat_vault", None) and not job.fresh:
@@ -2643,8 +2651,13 @@ def open_qwen4(a):
     if a.ctx and not 64 <= a.ctx <= q4.POSITIONS:
         raise nr.RunError(f"--ctx must be from 64 to {q4.POSITIONS} for Qwen4")
     try:
-        engine = q4.Engine(a.nabi, a.ngram, a.qwen4_engine, a.kv or "pro-q4", a.ctx)
-    except q4.EngineError as e:
+        snapshot = contextlib.nullcontext()
+        if a.warm is not None:
+            a.kv = a.kv or nabi_warm.metadata(a.warm)["kv"]
+            snapshot = nabi_warm.load(a.warm, a.nabi, a.tokenizer, a.ngram, a.kv, a.ctx)
+        with snapshot as warm:
+            engine = q4.Engine(a.nabi, a.ngram, a.qwen4_engine, a.kv or "pro-q4", a.ctx, warm=warm)
+    except (q4.EngineError, nabi_warm.UxError) as e:
         raise nr.RunError(str(e)) from None
     backend = Qwen4Backend(engine, tok, a.model_name or Path(a.nabi).stem)
     st = os.stat(a.nabi)
@@ -2722,6 +2735,7 @@ def parse_args(argv=None):
     ap.add_argument("--kv", choices=q4.KV, help="Qwen4: KV cache, centered with 4 or 8 bits, or FP32 (default pro-q4). Other models: "
                                                 "pro-q4 and pro-q8 stand for --pro-kv --kv-quant q4 and q8")
     ap.add_argument("--ngram", metavar="FILE", help="Qwen4: the n-gram table (default: the .ngram_q4 file next to --nabi)")
+    ap.add_argument("--warm", metavar="NAME", help="restore the Qwen4 repository prefix created with nabi warm")
     ap.add_argument("--qwen4-engine", metavar="PROGRAM", default=str(q4.ENGINE), help="from `make qwen4-cuda` (default %(default)s)")
     ap.add_argument("--draft-model", metavar="FILE", help="small CUDA .nabi model with the same token IDs, up to three guesses per pass")
     ap.add_argument("--spec", action="store_true", help="speculative decoding by prompt lookup: the same replies, "
@@ -2750,6 +2764,8 @@ def parse_args(argv=None):
     ap.add_argument("--verbose", action="store_true", help="log requests")
     a = ap.parse_args(argv)
     qwen4 = bool(a.nabi) and q4.is_v5(a.nabi)
+    if a.warm is not None and (not qwen4 or a.kv == "fp32"):
+        ap.error("--warm needs a Qwen4 v5 model with pro-q4 or pro-q8")
     recommended = q4.SAMPLING if qwen4 else nr.QWEN3_THINKING
     for k in ("temperature", "top_p", "top_k"):
         if getattr(a, k) is None:

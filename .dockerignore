@@ -1,0 +1,10 @@
+**
+!dist/
+dist/*
+!dist/SHA256SUMS
+!dist/nabi-*-linux-x86_64-cpu.tar.gz
+!dist/nabi-*-linux-x86_64-cuda.tar.gz
+!scripts/
+scripts/*
+!scripts/install.sh
+!scripts/docker-entrypoint.sh

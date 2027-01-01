@@ -19,15 +19,16 @@ client at NaBi when you need the longer context. The engine is MIT licensed.
 Public weights are free. [Custom calibration and private deployments](mailto:Colt@elyraon.com.co)
 are available separately.
 
+[Docker](#docker) · [RunPod template](docs/RUNPOD_TEMPLATE.md) · [Warm a repository](#persistent-repository-warmup) ·
 [Run on a 4090](#run-qwen4-on-one-gpu) · [Connect a coding client](docs/CLIENTS.md) ·
 [Reproduce the comparison](docs/BAKEOFF.md) · [Qwen3 on CPU or CUDA](#qwen3-quickstart)
 
 ## Run Qwen4 on one GPU
 
-Use **this source checkout** on Linux with Python 3.10+, a C++17 compiler, Make,
+For a prebuilt 4090 image, use [Docker](#docker). To build this checkout on Linux,
+install Python 3.10+, a C++17 compiler, Make,
 zlib headers and a CUDA toolkit. The [v0.4.1 release](https://github.com/colt2822/nabi/releases/tag/v0.4.1)
-has the standalone Qwen4 runner. The unified commands below require the newer
-source. The CPU archive does not include the Qwen4 executable.
+has the older standalone Qwen4 runner. The CPU archive omits the Qwen4 executable.
 
 ```bash
 # RTX 4090. Use 86 for a 3090 or 120 for a 5090 (CUDA 12.8+).
@@ -429,22 +430,71 @@ The model stays loaded regardless of `keep_alive`. Use the CLI for downloads and
 
 ## Docker
 
-Compose publishes `127.0.0.1:8080` and shares the host model store. The server binds to all interfaces
-inside the container, so set a bearer key first. Keep the same key in the shell for subsequent commands.
+The [NaBi image](https://github.com/colt2822/nabi/pkgs/container/nabi) ships
+the release kit and Qwen4 runner for **Linux x86-64 and RTX 4090 (sm_89)**.
+Use Docker Compose with the NVIDIA Container Toolkit or the
+[RunPod template](docs/RUNPOD_TEMPLATE.md). Set `NABI_GPU_ID` to the UUID
+of one GPU allocated to this server. Compose requires an explicit selection.
 
 ```bash
-mkdir -p "${NABI_HOME:-$HOME/.nabi}"
-export NABI_UID="$(id -u)" NABI_GID="$(id -g)"
-export NABI_API_KEY="$(openssl rand -hex 16)"
-docker compose build nabi
-docker compose run --rm nabi pull qwen3-14b
-docker compose up nabi
+export NABI_GPU_ID='GPU-REPLACE-WITH-YOUR-ALLOCATED-UUID'
+export NABI_API_KEY="$(openssl rand -hex 32)"
+docker compose up -d
+docker compose logs -f nabi
+# After startup, from another terminal with the same key
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS -H "Authorization: Bearer $NABI_API_KEY" http://127.0.0.1:8080/v1/models
 ```
 
-For NVIDIA, install the NVIDIA Container Toolkit and run `docker compose up --build nabi-gpu` in place
-of the last command. Both services use the same port. Run `export NABI_MODEL=qwen3-32b` after pulling that
-alias to serve it. To try the CPU image without weights, run `docker run --rm nabi:cpu run --mock "Hello"`
-after the build.
+Compose pulls `ghcr.io/colt2822/nabi:latest` after the first stable tag is
+published. Set `NABI_TAG` to pin a published tag. The server listens on
+`0.0.0.0:8080` inside the container and Compose publishes only
+`127.0.0.1:8080`. First start pulls and verifies `qwen4-35b:2.9bit` (25.57 GB).
+The named `nabi-cache` volume keeps models and warm snapshots under `/data`
+across `docker compose down`. The process runs as UID/GID 1000.
+The defaults are `NABI_CTX=524288`, `NABI_KV=pro-q4` and thinking off.
+Override `NABI_MODEL`, `NABI_CTX` or `NABI_KV` before starting Compose.
+A command after the image name invokes the CLI directly, for example
+`docker run --rm ghcr.io/colt2822/nabi:latest run --mock Hello`.
+
+## Persistent repository warmup
+
+Use Git and a current Qwen4 v5 CUDA runner with PRO-Q4 or PRO-Q8. Start with
+a downloaded model and stop any server occupying the same GPU before warming.
+
+```bash
+bin/nabi warm ./project --name project
+bin/nabi warm --list
+bin/nabi run qwen4-35b --warm project "Where is the cache initialized?"
+bin/nabi serve --warm project       # Ctrl-C to stop
+bin/nabi warm --rm project
+```
+
+`warm` defaults to `--model qwen4-35b` and `--kv pro-q4`. Use `--ctx` to
+limit the window. A prefix must leave room for the question and reply.
+The snapshot records the selected model and KV format. To use the same
+volume from Compose, start with the server stopped and the model pulled.
+
+```bash
+docker compose run --rm -v "$PWD/project:/repo:ro" nabi warm /repo --name project
+NABI_WARM=project docker compose up -d
+```
+
+Files are ordered by relative path. Git applies nested `.gitignore` rules
+even to tracked files. Symlinks, binary and non-UTF-8 files, Git metadata,
+`.env` and `.env.*`, `.ssh`, `.key` and `.pem` files are skipped. **Exclude
+other credentials and private material yourself.** Anyone who can query the
+warmed server can ask about the included content.
+
+Each name lives in `~/.cache/nabi/warm/<name>/`. The manifest hashes relative
+paths and file contents. `state.bin` contains token IDs, PRO-KV, the sparse
+index and recurrent state. Treat it like a copy of your code. Loading checks
+the state, model, tokenizer and n-gram table, then restores the prefix before
+the first request. It needs no checkout. Re-run `warm` with the same name
+to capture edits and restart the server to pick up the replacement.
+OpenAI responses include reused positions in
+`usage.prompt_tokens_details.cached_tokens`. The prefix still counts
+toward the context limit. See [Qwen4 serving](docs/QWEN4_NABI_V5.md#serving).
 
 ## Options worth knowing
 
@@ -567,7 +617,19 @@ intend to support. For repeat builds use the same toolchain, source and `SOURCE_
 
 The builder writes `nabi-<version>-linux-x86_64-cpu.tar.gz`, `install.sh` and `SHA256SUMS`.
 To add a CUDA tarball, supply `--cuda-lib build/libnabi_cuda.so` from a matching `make cuda-engine`
-build. No CUDA library is picked up implicitly. Each archive is extracted under `/tmp` and
+build. For the 4090 Docker kit, also supply the matching Qwen4 binary.
+Use a CUDA 12.4 Ubuntu 22.04 builder for compatibility with the runtime image.
+
+```bash
+make -j2 cuda-engine qwen4-cuda QWEN4_ARCH=89
+scripts/build_release.sh --cuda-lib build/libnabi_cuda.so --qwen4-bin build/nabi_qwen4_cuda
+docker build -t nabi:local .
+docker run --rm nabi:local run --mock Hello
+```
+
+The Dockerfile consumes the verified kit in `dist/`. `--target cpu` needs only the CPU kit.
+The [tag workflow](.github/workflows/docker.yml) builds and tests the image before publishing.
+No CUDA library is picked up implicitly. Each archive is extracted under `/tmp` and
 checked with `doctor` and `bench --mock` on a Python-only PATH. These checks cover the CPU
 runtime. Validate CUDA inference separately on the intended cards. Verify all outputs with
 `(cd dist && sha256sum -c SHA256SUMS)`.
@@ -595,6 +657,7 @@ run `NABI_GPU=0 NVCC=nvcc NABI_Q4_ARCH=sm_89 make test_nabi_qwen4_ops.run`.
 | `tools/nabi_run.py` | Run one prompt |
 | `tools/qwen4_run.py`, `src/nabi_qwen4_cuda.cu` | Standalone [Qwen4 v5](docs/QWEN4_NABI_V5.md) text runner and benchmarks |
 | `bin/nabi`, `tools/nabi_ux.py` | Chat, serving and benchmarks |
+| `tools/nabi_warm.py`, `src/nabi_qwen4_warm.h` | Named, persistent Qwen4 repository snapshots |
 | `tools/nabi_setup.py` | Client configuration and live API checks |
 | `tools/nabi_bakeoff.py` | Same-pod Qwen4 benchmarks and receipts |
 | `tools/nabi_pull.py` | Model names and tags, download, verification |

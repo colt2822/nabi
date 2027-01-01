@@ -1,0 +1,86 @@
+/* Exercise the production serializer with host memory instead of cudaMemcpy. */
+#include "nabi_qwen4_warm.h"
+#include <cassert>
+#include <unistd.h>
+
+struct engine {
+    struct saved { int pos; int32_t before[2]; std::vector<uint8_t> bytes; };
+    int max_seq = 512, vocab = 256, pos = 0, quant = 4;
+    bool prokv = true;
+    int32_t before[2] = {};
+    uint64_t recurrent = 0;
+    std::vector<uint8_t> pages = std::vector<uint8_t>((8 << 20) + 513);
+    uint8_t index[512] = {}, calibration[16] = {};
+    int fed = 0;
+
+    void reset() { recurrent = 0, pos = 0, before[0] = before[1] = 0; }
+    void feed(const int32_t *ids, size_t n) {
+        for (size_t i = 0; i < n; ++i, ++pos, ++fed) {
+            int id = ids[i];
+            pages[pos] = id;
+            pages[(8 << 20) + pos] = id + 1;
+            index[pos] = (uint8_t)(pos + id);
+            if (pos < 16) calibration[pos] = id;
+            recurrent = recurrent * 31 + before[0] + id;
+            before[0] = before[1], before[1] = id;
+        }
+    }
+    template<class F> void each_state(int, F f) { f(nullptr, sizeof(recurrent)); }
+    template<class F> void each_cache(int n, F f) {
+        f(calibration, sizeof(calibration));
+        f(pages.data(), (8 << 20) + n);
+        f(index, n);
+    }
+    void save(saved &s) {
+        s.pos = pos, s.before[0] = before[0], s.before[1] = before[1];
+        s.bytes.resize(sizeof(recurrent));
+        memcpy(s.bytes.data(), &recurrent, sizeof(recurrent));
+    }
+    void load(const saved &s) {
+        pos = s.pos, before[0] = s.before[0], before[1] = s.before[1];
+        memcpy(&recurrent, s.bytes.data(), sizeof(recurrent));
+    }
+};
+
+int main() {
+    for (int bits : {4, 8}) {
+        engine a, b;
+        a.quant = b.quant = bits;
+        qwen4_session<engine> first, restored;
+        std::vector<int32_t> ids;
+        for (int i = 0; i < 117; i++) ids.push_back(1 + i);
+        first.open(a, ids, {});
+        FILE *f = tmpfile();
+        assert(f && qwen4_warm(f, false, a, first, memcpy));
+        long size = ftell(f);
+        auto restore = [&]() { rewind(f); return qwen4_warm(f, true, b, restored, memcpy); };
+        b.prokv = false;
+        assert(!restore());
+        b.prokv = true;
+        b.quant = 0;
+        assert(!restore());
+        b.quant = bits;
+        b.max_seq = ids.size();
+        assert(!restore());
+        b.max_seq = 256;
+        assert(restore() && b.fed == 0 && b.pos == a.pos && b.recurrent == a.recurrent);
+        assert(b.pages == a.pages && !memcmp(a.index, b.index, sizeof(a.index)));
+        assert(!memcmp(a.calibration, b.calibration, sizeof(a.calibration)));
+        assert(restored.fed == ids && restored.marks.size() == 1);
+        // Repeated branches evict all marks except the restored one. Compare
+        // each branch with a full cold prefill, including the two-token history.
+        for (int branch = 1; branch <= 12; ++branch) {
+            auto prompt = ids;
+            prompt.insert(prompt.end(), {branch, 31, 32, 33});
+            b.fed = 0;
+            assert(restored.open(b, prompt, {ids.size() + 2}) == ids.size());
+            a.reset(), a.feed(prompt.data(), prompt.size());
+            assert(b.fed == 4 && b.recurrent == a.recurrent && b.pages == a.pages);
+        }
+        assert(!fseek(f, 0, SEEK_END) && fputc(0, f) != EOF && !restore()); // trailing bytes
+        assert(!ftruncate(fileno(f), size - 1) && !restore());             // missing tail
+        rewind(f);
+        assert(fputc('X', f) != EOF && !restore());                         // wrong version
+        fclose(f);
+    }
+}

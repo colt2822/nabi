@@ -71,6 +71,18 @@ for line in sys.stdin:
     if what == "forget":
         fed, marks = [], []
         say(cached=0)
+    if what == "warm-save":
+        with open(" ".join(a), "xb") as f:
+            f.write(struct.pack("<%%dI" %% len(fed), *fed))
+        say(cached=len(fed))
+    if what == "warm-load":
+        with open(a[1], "rb") as f:
+            raw = f.read()
+        with open(a[0], "wb") as f:
+            f.write(raw)
+        fed = list(struct.unpack("<%%dI" %% (len(raw) // 4), raw))
+        marks = [len(fed)]
+        say(cached=len(fed))
     if what in ("match", "open"):
         ids = list(struct.unpack("<%%dI" %% (os.path.getsize(a[0]) // 4), open(a[0], "rb").read()))
         cached = match(ids)
