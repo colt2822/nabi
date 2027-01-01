@@ -38,6 +38,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from nabi_qwen4 import find_cublas  # noqa: E402
+
 VOCAB = 248320
 SPEC = {"off": 0, "mtp": 1, "ngram": 2, "hybrid": 3}
 
@@ -60,6 +63,8 @@ class Engine:
         env = os.environ.copy()
         env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+        if "NABI_CUBLAS" not in env and (cublas := find_cublas()):
+            env["NABI_CUBLAS"] = cublas
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
         self.work = tempfile.TemporaryDirectory(prefix="qwen4-")
         self.tmp = Path(self.work.name) / "prompt.u32"

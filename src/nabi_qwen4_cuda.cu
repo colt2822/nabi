@@ -22,6 +22,13 @@
  *                                   Goes on from what it has of this prompt. CUT: positions worth returning to, such as the
  *                                   end of a message. LOGITS: file for the FP32 logits of the last token, or -
  *     next ID LOGITS                feeds one token. Both answer with the most likely next token
+ *     sampler T K P SEED            how `step` and `pick` choose from now on: temperature, top-k (0: off), top-p. T 0: the most likely token
+ *     step ID KEEP SPEC [EDIT]      feeds ID with up to 3 drafts (SPEC as for gen) and answers with one to four tokens. KEEP: how many of
+ *                                   the tokens of the last answer were right, ID being the last of them. Drafts change the speed, not the tokens
+ *     pick KEEP TRY [EDIT]          takes the first KEEP tokens of the last answer as right and chooses the one after them again
+ *     keep KEEP                     the last answer ends after KEEP tokens; for the end of a reply
+ *                                   EDIT: a file with what to do to the logits first: uint32 n, kind and m, then n pairs of uint32 id and
+ *                                   FP32 to add, then m ids: with kind 1 the only ones allowed, with kind 2 those that are not
  *     forget                        the next `open` reads its whole prompt. So do the commands below
  *     cold                          a 2.25-bit expert of every layer: nabi_225bit_cuda.cuh against the kernel of the engine
  *
@@ -30,6 +37,7 @@
  *     nabi_qwen4_prokv.cuh     Q4 or Q8 KV cache, Q8 index keys, parallel top-512 and sparse gather
  *     nabi_qwen4_moe_fast.cuh  router and the nine experts of a token, 3.25 and 2.25 bits mixed
  *     nabi3_cuda_ops.cuh       the 3.25-bit attention projections, INT8 activations
+ *     nabi_qwen4_sample.cuh    the next token from a row of logits; the logits stay on the card
  *     host                     embedding rows and n-gram rows, copied through pinned memory
  *
  * A pass has 1 to 4 tokens or up to 32. No sum depends on the size of the pass, so neither do the results.
@@ -41,9 +49,11 @@
 #include "nabi_qwen4_prokv.cuh"
 #include "nabi_225bit_cuda.cuh"
 #include "nabi_block.h"
+#include "nabi_qwen4_sample.cuh"
 #include "nabi_qwen4_session.h"
 #if !defined(NABI_QWEN4_SM61)
 #include "nabi_qwen4_prefill.cuh"
+#include "nabi_cublas_load.h"
 #define NABI_QWEN4_BULK 1
 #endif
 
@@ -64,6 +74,9 @@
 #include <unistd.h>
 #include <vector>
 #include <zlib.h>
+
+/* New glibc headers turn strtol, and atoi, into a function that systems before 2.38 do not have. */
+extern "C" long old_strtol(const char *, char **, int) __asm__("strtol");
 
 static void check(cudaError_t e, int line) {
     if (e == cudaSuccess) return;
@@ -308,51 +321,7 @@ __global__ void attn_flow_kernel(attn_flow_args c) {
     }
 }
 
-/* ---- tokens from logits ---- */
-
-/* The token of each of k rows of logits, as q4_argmax: equal logits go to the lowest id. PICK_BLOCKS blocks per row; the last one compares. */
-enum { PICK_BLOCKS = 64 };
-struct pick_part { float top; int32_t id; float mass; int32_t pad; };
-struct alignas(128) pick_state { pick_part part[PICK_BLOCKS]; int32_t arrived, pad[31]; };
-__device__ __forceinline__ void best_of_block(float &best, int &at, float *top, int32_t *id) {
-    top[threadIdx.x] = best, id[threadIdx.x] = at;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-#pragma unroll
-        for (int w = 1; w < BLOCK / 32; w++) {
-            const float o = top[32 * w + threadIdx.x];
-            const int i = id[32 * w + threadIdx.x];
-            if (o > best || (o == best && i < at)) best = o, at = i;
-        }
-#pragma unroll
-        for (int h = 1; h < 32; h *= 2) {
-            const float o = __shfl_xor_sync(0xffffffffu, best, h);
-            const int i = __shfl_xor_sync(0xffffffffu, at, h);
-            if (o > best || (o == best && i < at)) best = o, at = i;
-        }
-        if (threadIdx.x == 0) top[0] = best, id[0] = at;
-    }
-    __syncthreads();
-    best = top[0], at = id[0];
-}
-__global__ void pick_kernel(const float *logits, int vocab, int32_t *token, pick_state *state) {
-    __shared__ float top[BLOCK];
-    __shared__ int32_t id[BLOCK];
-    const int t = blockIdx.x / PICK_BLOCKS, b = blockIdx.x % PICK_BLOCKS;
-    const int from = (int)((int64_t)vocab * b / PICK_BLOCKS), end = (int)((int64_t)vocab * (b + 1) / PICK_BLOCKS);
-    const float *x = logits + (size_t)t * vocab;
-    float best = -INFINITY;
-    int at = vocab;
-#pragma unroll 8
-    for (int i = from + threadIdx.x; i < end; i += BLOCK) if (x[i] > best) best = x[i], at = i;
-    best_of_block(best, at, top, id);
-    if (threadIdx.x == 0) state[t].part[b] = {best, at, 0, 0};
-    if (!last_block(&state[t].arrived, PICK_BLOCKS)) return;
-    best = -INFINITY, at = vocab;
-    if (threadIdx.x < PICK_BLOCKS) best = state[t].part[threadIdx.x].top, at = state[t].part[threadIdx.x].id;
-    best_of_block(best, at, top, id);
-    if (threadIdx.x == 0) token[t] = at < vocab ? at : 0;
-}
+/* ---- tokens from logits, see also nabi_qwen4_sample.cuh ---- */
 
 /* The draft layer reads its token off a 2.25-bit copy of the head, a quarter of the bytes. The decoder checks every draft, so
  * an error costs time and never a token. Each warp of the pick then computes its best row again from the exact head. */
@@ -736,6 +705,10 @@ struct engine {
     int32_t *h_token;
     float *h_chance;
     q4_kept *h_kept;
+    /* drawing tokens */
+    draw_state *draws;
+    unsigned long long *draw_keys, *h_draw_keys;
+    uint32_t *edit, *h_edit; /* [vocab] biases, then the mask */
     /* state */
     int pos = 0, dpos = 0;
     int32_t before[2];
@@ -878,7 +851,7 @@ struct engine {
         nll = work<double>(WIDE), codes = work<act>(32 * WIDE);
         moe.logits = work<float>(WIDE * F_LOGITS_STRIDE), moe.routes = work<moe_route>(WIDE), moe.mid = work<float>(2 * WIDE * F_MID);
         moe.codes = work<act>(WIDE * F_CODES_STRIDE), moe.y = o, flags = work<moe_flags>(WIDE), graph_flags = work<moe_flags>(41 * KMAX);
-        picks = work<pick_state>(KMAX);
+        picks = work<pick_state>(KMAX), draws = work<draw_state>(KMAX), draw_keys = work<unsigned long long>(KMAX), edit = work<uint32_t>(edit_words());
         flow_state = work<flow_flags>(1), graph_flow = work<flow_flags>(FLOWS), kept = work<q4_kept>(1), chance = work<float>(KMAX);
         std::vector<float> t(4096, 1.0f);
         ones = work<float>(4096);
@@ -908,6 +881,7 @@ struct engine {
         CHECK(cudaMemcpy(turn, t.data(), t.size() * 4, cudaMemcpyHostToDevice));
         CHECK(cudaMallocHost(&h_embed, WIDE * 2048 * 4)), CHECK(cudaMallocHost(&h_rows, WIDE * Q4_GRAM_HEADS * grams.stride)), CHECK(cudaMallocHost(&h_token, WIDE * 4));
         CHECK(cudaMallocHost(&h_chance, KMAX * 4)), CHECK(cudaMallocHost(&h_kept, sizeof *h_kept));
+        CHECK(cudaMallocHost(&h_draw_keys, KMAX * sizeof *h_draw_keys)), CHECK(cudaMallocHost(&h_edit, edit_words() * 4));
         ple.table = (const uint16_t *)h_rows;
         CHECK(cudaFreeHost(staging)), staging = nullptr;
         reset();
@@ -925,6 +899,7 @@ struct engine {
         next_kept = {0, 0}, owed = Q4_OWE_NOTHING;
         max_nodes = 0;
         pos = dpos = 0, before[0] = before[1] = ple.eos;
+        unseen.clear(), decoded = false;
     }
 
     /* ---- CUDA Graphs ---- */
@@ -1252,6 +1227,45 @@ struct engine {
         pick_kernel<<<k * PICK_BLOCKS, BLOCK, 0, s>>>(logits, vocab, token, picks);
         CHECK(cudaMemcpyAsync(h_token, token, k * 4, cudaMemcpyDeviceToHost, s));
     }
+    /* Chooses again from rows `first` to `first` + k - 1 of the logits, in place of pick(). Row `first` follows the token at `position`. */
+    struct sampler { float temperature = 0, top_p = 1; int top_k = 0; unsigned long long seed = 0; } how;
+    void choose(int first, int k, long position, int attempt) {
+        for (int t = 0; t < k; t++) h_draw_keys[first + t] = draw_key(how.seed, position + t, attempt);
+        CHECK(cudaMemcpyAsync(draw_keys + first, h_draw_keys + first, k * sizeof *draw_keys, cudaMemcpyHostToDevice, s));
+        const bool best = how.temperature <= 0 || how.top_k == 1;
+        draw({logits + (size_t)first * vocab, draw_keys + first, vocab, k, how.top_k, how.top_p, best ? 0 : 1 / how.temperature, token + first, picks + first, draws + first}, s);
+        CHECK(cudaMemcpyAsync(h_token + first, token + first, k * 4, cudaMemcpyDeviceToHost, s));
+    }
+    /* Changes row `row` of the logits as the file says; see EDIT at the top. */
+    size_t edit_words() const { return 2 * (size_t)vocab + (vocab + 31) / 32; }
+    void change(int row, const std::string &path) {
+        FILE *f = fopen(path.c_str(), "rb");
+        uint32_t head[3] = {};
+        REQUIRE(f && fread(head, 4, 3, f) == 3 && head[0] <= (uint32_t)vocab && head[1] <= 2 && head[2] <= (uint32_t)vocab, "%s: not an edit", path.c_str());
+        const uint32_t n = head[0], kind = head[1];
+        const size_t words = (vocab + 31) / 32;
+        uint32_t *mask = h_edit + 2 * (size_t)vocab;
+        wait(); /* the last edit may still be on its way */
+        REQUIRE(fread(h_edit, 8, n, f) == n, "%s: too short", path.c_str());
+        for (uint32_t i = 0; i < n; i++) REQUIRE(h_edit[2 * i] < (uint32_t)vocab, "%s: bad token", path.c_str());
+        std::vector<uint32_t> ids(head[2]);
+        REQUIRE(fread(ids.data(), 4, ids.size(), f) == ids.size(), "%s: too short", path.c_str());
+        fclose(f);
+        std::fill(mask, mask + words, kind == 1 ? 0u : ~0u);
+        for (uint32_t i : ids) {
+            REQUIRE(i < (uint32_t)vocab, "%s: bad token", path.c_str());
+            mask[i >> 5] ^= 1u << (i & 31);
+        }
+        float *x = logits + (size_t)row * vocab;
+        if (kind) {
+            CHECK(cudaMemcpyAsync(edit + 2 * (size_t)vocab, mask, words * 4, cudaMemcpyHostToDevice, s));
+            logits_mask_kernel<<<PICK_BLOCKS, BLOCK, 0, s>>>(x, vocab, edit + 2 * (size_t)vocab);
+        }
+        if (n) {
+            CHECK(cudaMemcpyAsync(edit, h_edit, (size_t)n * 8, cudaMemcpyHostToDevice, s));
+            logits_bias_kernel<<<(int)std::min<uint32_t>(PICK_BLOCKS, (n + BLOCK - 1) / BLOCK), BLOCK, 0, s>>>(x, (const logit_bias *)edit, n);
+        }
+    }
     void propose(float *in) { /* from the small head */
         act_args a = encoding(in, 16, 1);
         a.hadamard = 0;
@@ -1375,6 +1389,17 @@ struct engine {
     }
     void wait() { CHECK(cudaStreamSynchronize(s)); }
 
+    /* Tokens the draft layer has not read. The streams of the token before unseen[t] are in X[unseen_from + t]. The last one is a
+     * placeholder until the next token is known. Empty: no token was read, or nobody keeps the draft layer up to date. */
+    std::vector<int32_t> unseen;
+    int unseen_from = 0;
+    bool drafts = true; /* a session keeps it up to date */
+    bool decoded = false; /* the last pass was one of decoding */
+    void catch_up(int32_t next, bool propose, bool with_graph) {
+        unseen.back() = next;
+        draft(unseen.data(), unseen_from, (int)unseen.size(), propose, with_graph), wait();
+    }
+
 #ifdef NABI_QWEN4_BULK
     /* ---- chunks of a prompt, see nabi_qwen4_prefill.cuh ---- */
     bulk_prefill bulk;
@@ -1480,9 +1505,21 @@ struct engine {
         const int all = (int)ids.size();
         int k = 0;
 #ifdef NABI_QWEN4_BULK
-        if (bulk.most && all > WIDE) return prefill_bulk(ids, with_draft);
+        if (bulk.most && all > WIDE && !decoded) k = prefill_bulk(ids, with_draft);
+        else
 #endif
         for (int at = 0; at < all; at += k) {
+            /* After decoding, one token alone first: a pass with drafts leaves states behind that it brings up to date. Without
+             * drafts too, so that the chunks after it are cut in the same places and give the same bits. */
+            if (decoded) {
+                decoded = false;
+                pass(&ids[at], k = 1, all == 1 ? LAST : NO_HEAD, true, false);
+                wait();
+                if (all == 1) break;
+                if (with_draft) draft(&ids[at + 1], 0, 1, false, false), wait();
+                k = prefill(std::vector<int32_t>(ids.begin() + 1, ids.end()), with_draft);
+                break;
+            }
             k = std::min<int>(WIDE, all - at);
             pass(&ids[at], k, at + k == all ? LAST : NO_HEAD, true, false);
             wait();
@@ -1493,15 +1530,17 @@ struct engine {
                 h_token[0] = next;
             }
         }
+        if (with_draft) unseen.assign(1, 0), unseen_from = k - 1;
         return k;
     }
 
     /* ---- for nabi_qwen4_session.h ---- */
     /* Keys and values stay where they are: a later token overwrites its position, as after a rejected draft. What no position
-     * keeps is copied to the host: the DeltaNet states, the history of the convolutions and the ring of index keys, 64 MB. */
-    struct saved { int pos; int32_t before[2]; std::vector<uint8_t> bytes; };
+     * keeps is copied to the host: the DeltaNet states, the history of the convolutions and the ring of index keys, 64 MB. And for
+     * the draft layer, which is a token behind, the streams of the last token. */
+    struct saved { int pos, dpos; int32_t before[2]; bool drafts; std::vector<uint8_t> bytes; };
     template <class F> void each_state(int past, F f) {
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; i < 41; i++) {
             const layer &l = L[i];
             if (l.full) f(l.tail, Q4_RING * Q4_INDEX_DIM * sizeof(float));
             else f(l.state, 32 * 128 * 128 * sizeof(float)), f(l.past + (size_t)past * Q4_LINEAR_WIDE, 3 * Q4_LINEAR_WIDE * sizeof(float));
@@ -1510,20 +1549,29 @@ struct engine {
     }
     void save(saved &to) {
         REQUIRE(!next_kept.late && owed == Q4_OWE_NOTHING, "a state with undecided tokens");
-        size_t size = 0, at = 0;
+        REQUIRE(unseen.size() <= 1, "a state with tokens the draft layer has not read");
+        size_t size = Q4_WIDE * sizeof(float), at = size;
         each_state(next_kept.past, [&](const float *, size_t n) { size += n; });
-        to.bytes.resize(size), to.pos = pos, to.before[0] = before[0], to.before[1] = before[1];
+        to.bytes.resize(size), to.pos = pos, to.dpos = dpos, to.drafts = !unseen.empty(), to.before[0] = before[0], to.before[1] = before[1];
         wait();
+        if (to.drafts) CHECK(cudaMemcpy(to.bytes.data(), X + (size_t)unseen_from * Q4_WIDE, at, cudaMemcpyDeviceToHost));
         each_state(next_kept.past, [&](const float *p, size_t n) { CHECK(cudaMemcpy(to.bytes.data() + at, p, n, cudaMemcpyDeviceToHost)), at += n; });
     }
     void load(const saved &from) {
-        size_t at = 0;
+        size_t at = Q4_WIDE * sizeof(float);
         wait();
+        CHECK(cudaMemcpy(X, from.bytes.data(), at, cudaMemcpyHostToDevice));
         each_state(0, [&](float *p, size_t n) { CHECK(cudaMemcpy(p, from.bytes.data() + at, n, cudaMemcpyHostToDevice)), at += n; });
         next_kept = {0, 0}, owed = Q4_OWE_NOTHING;
-        pos = from.pos, before[0] = from.before[0], before[1] = from.before[1];
+        pos = from.pos, dpos = from.dpos, before[0] = from.before[0], before[1] = from.before[1];
+        unseen.assign(from.drafts, 0), unseen_from = 0, decoded = false;
+        /* the draft layer reads its 16th token again and then centers its keys anew */
+        if (prokv && dpos < Q4_CALIB) CHECK(cudaMemset(L[40].cache.mean, 0, Q4_KV_WIDTH * sizeof(float)));
     }
-    void feed(const int32_t *ids, size_t n) { prefill(std::vector<int32_t>(ids, ids + n), false); }
+    void feed(const int32_t *ids, size_t n) {
+        if (drafts && !unseen.empty()) catch_up(ids[0], false, false);
+        prefill(std::vector<int32_t>(ids, ids + n), drafts);
+    }
 };
 static_assert((int)qwen4_session<engine>::FIRST_MARK == (int)Q4_CALIB, "a mark must not come before the keys are centered");
 
@@ -1582,28 +1630,28 @@ struct speculator {
     static void add(plan &a, double p, double extra) { a.ms += extra + pass_cost(a.k + 1) - pass_cost(a.k), a.all *= p, a.tokens += a.all, a.k++; }
 };
 
-static void generate(engine &E, int count, bool with_graph, int spec, const std::vector<int32_t> &prompt, bool ignore_eos) {
-    REQUIRE(prompt.size() + count - 1 <= (size_t)E.max_seq, "the context is full: --max-seq %d", E.max_seq);
-    E.reset();
-    gram_table &G = E.grams;
-    const double captured = E.capture_seconds, g0 = G.seconds, t0 = now();
-    const bool layer = spec == SPEC_MTP || spec == SPEC_HYBRID;
-    const int k = E.prefill(prompt, layer);
-    std::vector<int32_t> out = {E.h_token[0]}, text = prompt, copied;
-    text.push_back(out[0]);
-    const double t1 = now(), g1 = G.seconds;
-    const uint64_t rows1 = G.asked, mapped1 = G.mapped;
-    int passes = 0, accepted = 0, drafted = 0, from = k - 1, sizes[KMAX + 1] = {}, kept[KMAX + 1] = {}, from_copies = 0, right_copies = 0;
-    double drafting = 0;
-    std::vector<int32_t> feed = {out[0]}; /* tokens the draft layer has not seen; X[from ..] are the streams before them */
-    std::vector<double> steps;
+/* One pass of decoding after another: proposes, checks, and says which tokens follow. What was fed beyond the tokens that the
+ * caller then keeps costs nothing, see engine::settle(). */
+struct stepper {
+    engine &E;
     speculator S;
-    while ((int)out.size() < count && (ignore_eos || !stops(out.back()))) {
+    std::vector<int32_t> ids, said, copied; /* fed by the last pass, until keep(); said[t] is the token after ids[t] */
+    long at = 0;                            /* position of ids[0] */
+    int length = 0;                         /* of the match, if the drafts were copied */
+    double drafting = 0;
+    explicit stepper(engine &e) : E(e) {}
+
+    /* After a prompt of n tokens. */
+    void begin(size_t n) { ids.clear(), said.assign(1, E.h_token[0]), at = (long)n - 1; }
+
+    /* text: everything so far; its last token was not fed yet. `draw`: by engine::how, else the most likely tokens. */
+    void step(const std::vector<int32_t> &text, int spec, bool with_graph, bool ignore_eos, bool draw, const std::string &edit = "") {
         const double t = now();
-        std::vector<int32_t> ids = {out.back()};
-        int length = 0;
+        const bool layer = spec == SPEC_MTP || spec == SPEC_HYBRID;
         const int room = E.verify_room();
-        if (layer) E.draft(feed.data(), from, (int)feed.size(), true, with_graph), E.wait();
+        ids.assign(1, text.back()), length = 0;
+        if (!E.unseen.empty()) E.catch_up(text.back(), layer, with_graph);
+        REQUIRE(!layer || !E.unseen.empty(), "drafts need a prompt that the draft layer has read");
         if (spec == SPEC_MTP) ids.push_back(E.h_token[0]);
         if (spec == SPEC_NGRAM || spec == SPEC_HYBRID) {
             length = speculator::copy(text, copied);
@@ -1634,16 +1682,60 @@ static void generate(engine &E, int count, bool with_graph, int spec, const std:
         if ((int)ids.size() > room) ids.resize(room);
         const int n = (int)ids.size();
         drafting += now() - t;
-        E.pass(ids.data(), n, engine::EVERY, n == 1, with_graph), E.wait();
+        at = E.pos;
+        E.pass(ids.data(), n, engine::EVERY, n == 1, with_graph), E.decoded = true;
+        if (!edit.empty()) E.change(0, edit);
+        if (draw) E.choose(0, n, at, 0);
+        E.wait();
         int stay = 1;
         while (stay < n && E.h_token[stay - 1] == ids[stay] && (ignore_eos || !stops(ids[stay]))) stay++;
-        if (n > 1) E.settle(ids.data(), stay);
-        feed.assign(E.h_token, E.h_token + stay), from = 0;
-        out.insert(out.end(), feed.begin(), feed.end()), text.insert(text.end(), feed.begin(), feed.end());
-        if (length && n > 1) S.learn(length, n - 1, stay - 1), from_copies += n - 1, right_copies += stay - 1;
+        said.assign(E.h_token, E.h_token + stay);
+        if (length && n > 1) S.learn(length, n - 1, stay - 1);
+    }
+    /* The first `count` tokens of the last answer are right: as many of the fed ones stay. Returns them. */
+    std::vector<int32_t> keep(int count) {
+        std::vector<int32_t> fed;
+        if (ids.empty()) return fed;
+        REQUIRE(count >= 1 && count <= (int)said.size(), "the last answer had %zu tokens", said.size());
+        if (ids.size() > 1) E.settle(ids.data(), count);
+        fed.assign(ids.begin(), ids.begin() + count);
+        if (!E.unseen.empty()) E.unseen.assign(said.begin(), said.begin() + count), E.unseen_from = 0;
+        ids.clear();
+        return fed;
+    }
+    /* Chooses the token after the first `count` ones of the last answer again. */
+    void again(int count, int attempt, const std::string &edit) {
+        REQUIRE(count >= 0 && count < (int)said.size(), "the last answer had %zu tokens", said.size());
+        if (!edit.empty()) E.change(count, edit);
+        E.choose(count, 1, at + count, attempt), E.wait();
+        said.resize(count + 1), said[count] = E.h_token[count];
+    }
+};
+
+static void generate(engine &E, int count, bool with_graph, int spec, const std::vector<int32_t> &prompt, bool ignore_eos) {
+    REQUIRE(prompt.size() + count - 1 <= (size_t)E.max_seq, "the context is full: --max-seq %d", E.max_seq);
+    E.reset();
+    gram_table &G = E.grams;
+    const double captured = E.capture_seconds, g0 = G.seconds, t0 = now();
+    E.prefill(prompt, spec == SPEC_MTP || spec == SPEC_HYBRID);
+    std::vector<int32_t> out = {E.h_token[0]}, text = prompt;
+    text.push_back(out[0]);
+    const double t1 = now(), g1 = G.seconds;
+    const uint64_t rows1 = G.asked, mapped1 = G.mapped;
+    int passes = 0, accepted = 0, drafted = 0, sizes[KMAX + 1] = {}, kept[KMAX + 1] = {}, from_copies = 0, right_copies = 0;
+    std::vector<double> steps;
+    stepper S(E);
+    while ((int)out.size() < count && (ignore_eos || !stops(out.back()))) {
+        const double t = now();
+        S.step(text, spec, with_graph, ignore_eos, false);
+        const int n = (int)S.ids.size(), stay = (int)S.said.size();
+        out.insert(out.end(), S.said.begin(), S.said.end()), text.insert(text.end(), S.said.begin(), S.said.end());
+        S.keep(stay);
+        if (S.length && n > 1) from_copies += n - 1, right_copies += stay - 1;
         drafted += n - 1, accepted += stay - 1, sizes[n]++, kept[stay]++, passes++;
         steps.push_back(now() - t);
     }
+    const double drafting = S.drafting;
     E.wait();
     const double t2 = now();
     if ((int)out.size() > count) out.resize(count);
@@ -1806,10 +1898,29 @@ static void answer(engine &E, size_t cached, size_t fed, double seconds, const s
     printf("{\"token\": %d, \"cached\": %zu, \"fed\": %zu, \"seconds\": %.6f}\n", E.h_token[0], cached, fed, seconds);
 }
 
+static void answer(const stepper &S, size_t drafted, double seconds) {
+    printf("{\"tokens\": [");
+    for (size_t i = 0; i < S.said.size(); i++) printf("%s%d", i ? ", " : "", S.said[i]);
+    printf("], \"drafted\": %zu, \"seconds\": %.6f}\n", drafted, seconds);
+}
+
+/* The cards this program has kernels for; scripts/build_release.sh looks for this text. */
+#ifndef NABI_QWEN4_ARCHS
+#define NABI_QWEN4_ARCHS ""
+#endif
+static const char built_for[] = "NABI_QWEN4_ARCHS=" NABI_QWEN4_ARCHS;
+static bool runs_on(int major, int minor) {
+    std::istringstream in(strchr(built_for, '=') + 1);
+    bool any = false;
+    for (int a; in >> a; any = true) if (a / 10 == major && a % 10 <= minor) return true;
+    return !any;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--archs")) return puts(strchr(built_for, '=') + 1), 0;
     const char *model = nullptr, *table = nullptr, *rows = nullptr;
     int max_seq = 0, keep = 0, one_launch = 1, chunk = -1;
-    bool tensor = true, full = false;
+    bool tensor = true, full = false, drafts = true;
     int quant = NABI_CUDA_KV_Q4;
     bool prewarm = false;
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -1824,7 +1935,7 @@ int main(int argc, char **argv) {
         }
         else if (o == "--max-seq") {
             char *end;
-            const long n = strtol(argv[i + 1], &end, 10);
+            const long n = old_strtol(argv[i + 1], &end, 10);
             REQUIRE(!*end && n >= 64 && n <= I_MAX_GROUPS * I_RATIO,
                     "--max-seq must be from 64 to %d", I_MAX_GROUPS * I_RATIO);
             max_seq = (int)n;
@@ -1833,10 +1944,10 @@ int main(int argc, char **argv) {
             REQUIRE(mode == "pro-q4" || mode == "pro-q8" || mode == "fp32", "--kv must be pro-q4, pro-q8 or fp32");
             quant = mode == "pro-q4" ? NABI_CUDA_KV_Q4 : mode == "pro-q8" ? NABI_CUDA_KV_Q8 : 0;
         }
-        else if (o == "--flow") one_launch = atoi(argv[i + 1]);
+        else if (o == "--flow") one_launch = (int)old_strtol(argv[i + 1], nullptr, 10);
         else if (o == "--prefill-chunk") {
             char *end;
-            const long n = strtol(argv[i + 1], &end, 10);
+            const long n = old_strtol(argv[i + 1], &end, 10);
             REQUIRE(!*end && n >= 0 && n <= 2048 && n % 32 == 0, "--prefill-chunk must be 0 (passes of 32) or a multiple of 32 up to 2048");
             chunk = (int)n;
         } else if (o == "--prefill-math") {
@@ -1844,10 +1955,11 @@ int main(int argc, char **argv) {
             REQUIRE(math == "gemm" || math == "full" || math == "int", "--prefill-math must be gemm, full or int");
             tensor = math != "int", full = math == "full";
         }
-        else if (o == "--keep-cached") keep = atoi(argv[i + 1]);
+        else if (o == "--drafts") drafts = old_strtol(argv[i + 1], nullptr, 10) != 0; /* 0: `open` leaves the draft layer out, and `step` cannot use it */
+        else if (o == "--keep-cached") keep = (int)old_strtol(argv[i + 1], nullptr, 10);
         else REQUIRE(false, "unknown option %s", o.c_str());
     }
-    REQUIRE(model && argc % 2, "usage: %s --nabi FILE --ngram FILE [--prewarm-ngram 0|1] [--rows FILE] [--max-seq N] [--kv pro-q4|pro-q8|fp32] [--flow 0|1] [--keep-cached 0|1] [--prefill-chunk N] [--prefill-math gemm|full|int]", argv[0]);
+    REQUIRE(model && argc % 2, "usage: %s --nabi FILE --ngram FILE [--prewarm-ngram 0|1] [--rows FILE] [--max-seq N] [--kv pro-q4|pro-q8|fp32] [--flow 0|1] [--keep-cached 0|1] [--prefill-chunk N] [--prefill-math gemm|full|int] [--drafts 0|1]", argv[0]);
     const bool prokv = quant != 0;
     if (!max_seq) max_seq = prokv ? 524288 : 8192;
     CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
@@ -1857,15 +1969,27 @@ int main(int argc, char **argv) {
 #if defined(NABI_QWEN4_SM61)
     REQUIRE(p.major == 6, "built for sm_61, but the visible device is %s", p.name);
 #endif
+    REQUIRE(runs_on(p.major, p.minor), "%s is sm_%d%d, and this program has kernels for sm_ %s only. Build it with make -B qwen4-cuda QWEN4_ARCH=%d%d",
+            p.name, p.major, p.minor, strchr(built_for, '=') + 1, p.major, p.minor);
     const double t = now();
     model_file f(model);
     gram_table g(table, rows);
     size_t free0, free1, total;
     CHECK(cudaMemGetInfo(&free0, &total));
     engine E(f, g, max_seq, keep, quant);
-    E.one_launch = one_launch;
+    E.one_launch = one_launch, E.drafts = drafts;
+    std::string blas;
 #ifdef NABI_QWEN4_BULK
-    if (chunk < 0) chunk = prokv && p.major >= 8 ? std::min(1024, (max_seq + 31) / 32 * 32) : 0;
+    if (chunk) blas = nabi_load_cublas();
+    if (chunk > WIDE) REQUIRE(!blas.empty(), "--prefill-chunk needs cuBLAS: %s was not found. NABI_CUBLAS can name it", NABI_CUBLAS_SO);
+    if (chunk < 0) {
+        chunk = prokv && p.major >= 8 ? std::min(1024, (max_seq + 31) / 32 * 32) : 0;
+        if (chunk && blas.empty()) {
+            chunk = 0;
+            fprintf(stderr, "note: %s was not found, so prompts are read 32 tokens at a time, which is slower. `pip install nvidia-cublas-cu%d` adds it\n",
+                    NABI_CUBLAS_SO, CUBLAS_VER_MAJOR);
+        }
+    }
     if (chunk > WIDE) E.start_bulk(chunk, tensor, full || !tensor);
     else chunk = 0;
 #else
@@ -1879,39 +2003,73 @@ int main(int argc, char **argv) {
     if (g.base) madvise((void *)g.base, g.bytes, MADV_RANDOM);
     printf("{\"ready\": true, \"card\": \"%s\", \"bus\": %d, \"load_s\": %.1f, \"weight_bytes\": %zu, \"weight_gib\": %.3f, \"bank_bytes\": %zu, \"state_and_work_bytes\": %zu, "
            "\"allocated_bytes\": %zu, \"max_seq\": %d, \"kv\": \"%s\", \"index\": \"%s\", \"kv_bytes\": %zu, \"index_bytes\": %zu, \"free_bytes\": %zu, \"total_bytes\": %zu, "
-           "\"ngram_format\": \"%s\", \"ngram_bytes\": %zu, \"prewarm_s\": %.3f, \"ngram_resident_pages\": %ld, \"ngram_pages\": %zu, \"prefill_chunk\": %d, \"prefill_math\": \"%s\"}\n",
+           "\"ngram_format\": \"%s\", \"ngram_bytes\": %zu, \"prewarm_s\": %.3f, \"ngram_resident_pages\": %ld, \"ngram_pages\": %zu, \"prefill_chunk\": %d, \"prefill_math\": \"%s\", "
+           "\"drafts\": %s, \"cublas\": \"%s\"}\n",
            p.name, p.pciBusID, now() - t, E.weight_bytes, E.weight_bytes / 1073741824.0, E.bank_bytes, E.state_bytes, free0 - free1, max_seq,
            quant == NABI_CUDA_KV_Q8 ? "pro-q8" : prokv ? "pro-q4" : "fp32", prokv ? "int8" : "fp32", E.kv_bytes, E.index_bytes, free1, total,
-           g.q4 ? "q4" : "bf16", g.bytes, warm_seconds, resident, (g.bytes + g.page - 1) / g.page, chunk, !chunk ? "passes of 32" : !tensor ? "int" : full ? "full" : "gemm");
+           g.q4 ? "q4" : "bf16", g.bytes, warm_seconds, resident, (g.bytes + g.page - 1) / g.page, chunk, !chunk ? "passes of 32" : !tensor ? "int" : full ? "full" : "gemm",
+           drafts ? "true" : "false", blas.c_str());
     fflush(stdout);
     char *line = nullptr;
     size_t cap = 0;
     qwen4_session<engine> session;
+    stepper S(E);
+    auto keep_said = [&](int count) { /* 0: all */
+        const std::vector<int32_t> fed = S.keep(count ? count : (int)S.said.size());
+        session.fed.insert(session.fed.end(), fed.begin(), fed.end());
+    };
+    auto edit_of = [](std::istringstream &in) { std::string path; in >> path; return path == "-" ? std::string() : path; };
     while (getline(&line, &cap, stdin) > 0) {
         std::istringstream in(line);
         std::string what, file, out;
         in >> what;
-        if (what == "forget") session.forget(), printf("{\"cached\": 0}\n");
+        if (what == "forget") S.ids.clear(), S.said.clear(), session.forget(), printf("{\"cached\": 0}\n");
         else if (what == "match") {
             REQUIRE(in >> file, "match FILE");
+            keep_said(0);
             printf("{\"cached\": %zu}\n", session.match(read_ids(file)).from);
         } else if (what == "open") {
             REQUIRE(in >> file >> out, "open FILE LOGITS [CUT ..]");
+            keep_said(0);
             const std::vector<int32_t> ids = read_ids(file);
             REQUIRE(ids.size() <= (size_t)max_seq, "the context is full: --max-seq %d", max_seq);
             std::vector<size_t> cuts;
             for (size_t cut; in >> cut;) cuts.push_back(cut);
             const double from = now();
             const size_t cached = session.open(E, ids, cuts);
+            S.begin(ids.size());
             answer(E, cached, ids.size(), now() - from, out);
-        } else if (what == "next") {
+        } else if (what == "sampler") {
+            engine::sampler to;
+            REQUIRE(in >> to.temperature >> to.top_k >> to.top_p >> to.seed && to.temperature >= 0 && to.top_k >= 0 && to.top_p >= 0, "sampler T K P SEED");
+            E.how = to;
+            printf("{\"temperature\": %g}\n", to.temperature);
+        } else if (what == "keep") {
+            int count;
+            REQUIRE(in >> count && count > 0, "keep KEEP");
+            keep_said(count);
+            printf("{\"fed\": %zu}\n", session.fed.size());
+        } else if (what == "next" || what == "step") {
             int32_t id;
-            REQUIRE(in >> id >> out && !session.fed.empty(), "next ID LOGITS, after open");
+            int count = 0, spec = SPEC_OFF;
+            REQUIRE(in >> id && !session.fed.empty(), "%s ID .., after open", what.c_str());
+            if (what == "next") REQUIRE(in >> out, "next ID LOGITS");
+            else REQUIRE(in >> count >> spec && count > 0 && spec >= 0 && spec < SPEC_MODES, "step ID KEEP SPEC [EDIT]");
             const double from = now();
-            E.pass(&id, 1, engine::LAST, true, true), E.wait();
-            session.fed.push_back(id);
-            answer(E, session.fed.size() - 1, session.fed.size(), now() - from, out);
-        } else if (session.forget(), what == "gen" || what == "bench") { /* bench: does not stop at the end of the text */
+            keep_said(count);
+            session.fed.push_back(id); /* the text, for a moment */
+            if (!E.drafts && (spec == SPEC_MTP || spec == SPEC_HYBRID)) spec = SPEC_NGRAM;
+            S.step(session.fed, spec, true, false, what == "step", what == "step" ? edit_of(in) : "");
+            session.fed.pop_back();
+            if (what == "next") answer(E, session.fed.size(), session.fed.size() + 1, now() - from, out);
+            else answer(S, S.ids.size() - 1, now() - from);
+        } else if (what == "pick") {
+            int count, attempt;
+            REQUIRE(in >> count >> attempt, "pick KEEP TRY [EDIT]");
+            const double from = now();
+            S.again(count, attempt, edit_of(in));
+            answer(S, 0, now() - from);
+        } else if (S.ids.clear(), session.forget(), what == "gen" || what == "bench") { /* bench: does not stop at the end of the text */
             int n, graph, mtp;
             REQUIRE(in >> n >> graph >> mtp >> file && n > 0 && mtp >= 0 && mtp < SPEC_MODES, "gen N GRAPH SPEC FILE");
             generate(E, n, graph, mtp, read_ids(file), what == "bench");
@@ -1935,7 +2093,7 @@ int main(int argc, char **argv) {
             std::string arg;
             if (in >> arg) {
                 char *end;
-                const long width = strtol(arg.c_str(), &end, 10);
+                const long width = old_strtol(arg.c_str(), &end, 10);
                 if (*end) out = arg;
                 else {
                     REQUIRE(width >= 1 && width <= KMAX, "force K must be from 1 to %d", KMAX);

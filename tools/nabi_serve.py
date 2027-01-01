@@ -44,8 +44,8 @@ FP16, Q8 or Q4 KV) and on CUDA with --pro-kv. Explicit vault paths and KV tierin
 --kv-quant q8 and q4, and --kv-vault-save / --kv-vault-load, work on both backends.
 
 A Qwen4 file (.nabi version 5) runs in build/nabi_qwen4_cuda, one request at a time; see tools/nabi_qwen4.py. --kv pro-q4,
-pro-q8 or fp32 is its KV cache, for other models short for --pro-kv --kv-quant q4 or q8. It decodes a token per pass: the
-drafts of tools/qwen4_run.py --spec need greedy decoding and are not used here.
+pro-q8 or fp32 is its KV cache, for other models short for --pro-kv --kv-quant q4 or q8. Tokens are
+chosen on the card, with up to three drafts per pass that do not change the reply: a seed gives the same one with --drafts off.
 
 The /api/chat and /api/generate endpoints stream Ollama NDJSON unless "stream" is false. A name other
 than the loaded model's is a 404; no name means the loaded model. The options temperature, top_p, top_k,
@@ -689,25 +689,26 @@ class CudaBackend(NabiBackend):
 
 
 class Qwen4Backend(NabiBackend):
-    """build/nabi_qwen4_cuda through nabi_qwen4.Engine, which keeps the conversation and knows what it can reuse. A fed token
-    waits until sample() knows whether its logits are needed."""
-    kind, copies, chat_format, pro_kv, chat_vault, spec, held = "cuda", False, "qwen4", False, None, False, False
+    """build/nabi_qwen4_cuda through nabi_qwen4.Engine, which keeps the conversation and knows what it can reuse.
+
+    The engine chooses the tokens, up to four in a pass with its own drafts. `ready` has those that sample() did not return
+    yet, `used` counts the others of the last answer. A grammar or a penalty goes to the engine as an edit of the logits."""
+    kind, copies, chat_format, pro_kv, chat_vault, held = "cuda", False, "qwen4", False, None, False
     whole_prompt = True  # feed_batch() takes it
     SLICE = 16384        # prompt tokens between two looks at `cancelled`
+    TRIES = 4            # greedy tokens that a grammar may refuse before its mask is made
 
-    def __init__(self, engine, tokenizer, model):
-        self.engine, self.tok, self.model = engine, tokenizer, model
-        self.context, self.sampling = engine.info["max_seq"], load_sampler()
+    def __init__(self, engine, tokenizer, model, spec=True):
+        self.engine, self.tok, self.model, self.spec = engine, tokenizer, model, spec
+        self.context = engine.info["max_seq"]
         # Tags of the chat format are text here; what the template alone may write is not.
         hidden = {i for s, i in tokenizer.special.items() if s.startswith("<|")}
         names = {**tokenizer.names, **tokenizer.names_special}
         self.tokens = [None if i in hidden or i not in names else tokenizer.decode_bytes(i) or None for i in range(q4.VOCAB)]
         self.eos = tuple(tokenizer.special[s] for s in ENDS)
-        self.nothing = (C.c_float * q4.VOCAB)(*[-math.inf] * q4.VOCAB)
-        self.logits = (C.c_float * q4.VOCAB)()
         self.kv, self.draft = {"hits": 0, "evictions": 0, "prefetches": 0}, {"proposed": 0, "accepted": 0}
-        self.ready, self.host_sampler = collections.deque(), (None, None, None)
-        self.history, self.waiting, self.cuts, self.choice = [], None, (), None
+        self.ready, self.used, self.sampler = collections.deque(), 0, None
+        self.history, self.waiting, self.cuts = [], None, ()
 
     def call(self, what, *args):
         try:
@@ -720,7 +721,11 @@ class Qwen4Backend(NabiBackend):
         """cuts: positions at which a later prompt may leave this one."""
         if not self.engine.alive():  # one bad request must not end the service
             self.call(self.engine.start)
-        self.waiting, self.cuts = None, cuts
+            self.used = 0
+        if self.used:  # the last reply may have ended before the last token of a pass
+            self.call(self.engine.keep, self.used)
+        self.ready.clear()
+        self.waiting, self.used, self.sampler, self.cuts = None, 0, None, cuts
         cached = self.call(self.engine.match, ids)
         self.history = list(ids[:cached])
         return cached
@@ -728,6 +733,7 @@ class Qwen4Backend(NabiBackend):
     def forget(self):
         if self.engine.alive():
             self.call(self.engine, "forget")
+        self.used = 0
 
     def feed_batch(self, tokens, cancelled=None):
         history = self.history
@@ -739,27 +745,53 @@ class Qwen4Backend(NabiBackend):
             if now > 1 and at + now < n and len(history) + now in self.cuts:
                 now -= 1  # the engine marks positions inside a slice only
             ids = history + tokens[at:at + now]
-            self.choice = self.call(self.engine.open, ids, [c for c in self.cuts if len(history) < c < len(ids)],
-                                    self.logits if at + now == n else None)["token"]
+            first = self.call(self.engine.open, ids, [c for c in self.cuts if len(history) < c < len(ids)])["token"]
             at, history = at + now, ids
             self.history = history
+            self.ready, self.used = collections.deque([first]), 0
         return True
 
     def feed(self, token, last):
         if len(self.history) >= self.context:
             return False
-        self.waiting = token
+        self.waiting = None if self.ready else token
         self.history.append(token)
         return True
 
     def sample(self, params, constraint):
-        greedy = constraint is None and not params["counts"] and params["sampler"].temperature == 0
+        """Masks and penalties come before top-k and top-p, as in nabi_sample.c."""
+        s, e = params["sampler"], self.engine
+        greedy = s.temperature == 0 or s.top_k == 1
+        bias = {token: -(params["presence_penalty"] + n * params["frequency_penalty"]) for token, n in params["counts"].items()}
+        # A greedy token that the grammar takes is the best of those it takes, so the mask can wait.
+        mask = constraint.mask() if constraint is not None and not greedy else None
+        if mask is not None and not mask:
+            raise nr.RunError("the grammar allows no token of this vocabulary")
+        edit = e.write_edit(bias, mask)
+        fresh, self.sampler = self.sampler is not s, s
+        if fresh:
+            self.call(e.sampler, s.temperature, s.top_k, s.top_p, s.seed)
         if self.waiting is not None:
             token, self.waiting = self.waiting, None
-            self.choice = self.call(self.engine.next, token, None if greedy else self.logits)["token"]
-        return self.choice if greedy else super().sample(params, constraint)
-
-    pick = CudaBackend.pick
+            r = self.call(e.step, token, self.used, q4.SPEC["hybrid" if self.spec and edit == "-" else "off"], edit)
+            self.ready, self.used = collections.deque(r["tokens"]), 0
+            self.draft["proposed"] += r["drafted"]
+            self.draft["accepted"] += len(r["tokens"]) - 1
+        elif edit != "-" or fresh and not greedy:  # the engine did not know this when it chose
+            self.ready = collections.deque([self.call(e.pick, self.used, 0, edit)])
+        for tries in range(1, q4.VOCAB):
+            token = self.ready.popleft()
+            if token < 0:
+                raise nr.RunError("the grammar allows no token of this vocabulary" if token == -2 else "the model produced NaN logits")
+            if constraint is None or constraint.allows(token):
+                self.used += 1
+                return token
+            if mask is None and tries >= self.TRIES and (mask := constraint.mask()) is not None:
+                edit = e.write_edit(None, mask)
+            else:
+                edit = e.write_edit({token: -math.inf})
+            self.ready = collections.deque([self.call(e.pick, self.used, tries, edit)])
+        raise nr.RunError("the grammar allows no token of this vocabulary")
 
     def drop_spec(self):
         pass
@@ -2643,10 +2675,10 @@ def open_qwen4(a):
     if a.ctx and not 64 <= a.ctx <= q4.POSITIONS:
         raise nr.RunError(f"--ctx must be from 64 to {q4.POSITIONS} for Qwen4")
     try:
-        engine = q4.Engine(a.nabi, a.ngram, a.qwen4_engine, a.kv or "pro-q4", a.ctx)
+        engine = q4.Engine(a.nabi, a.ngram, a.qwen4_engine, a.kv or "pro-q4", a.ctx, drafts=a.drafts == "hybrid")
     except q4.EngineError as e:
         raise nr.RunError(str(e)) from None
-    backend = Qwen4Backend(engine, tok, a.model_name or Path(a.nabi).stem)
+    backend = Qwen4Backend(engine, tok, a.model_name or Path(a.nabi).stem, a.drafts == "hybrid")
     st = os.stat(a.nabi)
     bits = re.search(r":([\d.]+)bit$", backend.model)
     backend.about = {"size": st.st_size, "modified": st.st_mtime, "quantization": f"{bits[1]}-bit" if bits else "mixed 2.25/3.25-bit",
@@ -2723,6 +2755,8 @@ def parse_args(argv=None):
                                                 "pro-q4 and pro-q8 stand for --pro-kv --kv-quant q4 and q8")
     ap.add_argument("--ngram", metavar="FILE", help="Qwen4: the n-gram table (default: the .ngram_q4 file next to --nabi)")
     ap.add_argument("--qwen4-engine", metavar="PROGRAM", default=str(q4.ENGINE), help="from `make qwen4-cuda` (default %(default)s)")
+    ap.add_argument("--drafts", choices=q4.SPEC, default="hybrid", help="Qwen4: up to three guesses per pass, from the model's own draft layer "
+                    "and from copies of the text. They change the speed, not the replies (default hybrid)")
     ap.add_argument("--draft-model", metavar="FILE", help="small CUDA .nabi model with the same token IDs, up to three guesses per pass")
     ap.add_argument("--spec", action="store_true", help="speculative decoding by prompt lookup: the same replies, "
                                                         "faster where they repeat the conversation")
@@ -2763,7 +2797,7 @@ def parse_args(argv=None):
     if qwen4:
         other = ("batch_scheduler", "draft_model", "kv_vault_mount", "kv_vault_load", "kv_vault_save", "bitrip_kv", "hot_tokens", "spec", "pro_kv")
         if wrong := [k for k in other if getattr(a, k)]:
-            ap.error(f"--{wrong[0].replace('_', '-')} is not available for Qwen4" + ("; use --kv" if wrong[0] == "pro_kv" else ""))
+            ap.error(f"--{wrong[0].replace('_', '-')} is not available for Qwen4" + {"pro_kv": "; use --kv", "spec": "; see --drafts"}.get(wrong[0], ""))
     elif a.kv == "fp32" or a.kv and a.mock:
         ap.error("--kv fp32 is only for Qwen4; see --kv-dtype" if not a.mock else "--kv needs a real model")
     elif a.kv:

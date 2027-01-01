@@ -327,41 +327,41 @@ def auto_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv_quant
 
 # GB per position of Qwen4's KV cache and index: the whole card at 524,288 and at 4,096 positions on an RTX 4090.
 QWEN4_POSITION = {"pro-q4": 8.08e-6, "pro-q8": 12.91e-6, "fp32": 47.5e-6}
-QWEN4_LEAST = 8192
+QWEN4_LEAST, QWEN4_USUAL = 8192, 524288  # positions; device_gb in nabi_pull.py is for the second. More, up to 1,048,576, only with --ctx
 
 
 def qwen4_need(m, ctx, kv="pro-q4"):
     """GB of GPU memory."""
-    return m["device_gb"] - q4.POSITIONS * QWEN4_POSITION["pro-q4"] + ctx * QWEN4_POSITION[kv] + 0.3
+    return m["device_gb"] - QWEN4_USUAL * QWEN4_POSITION["pro-q4"] + ctx * QWEN4_POSITION[kv] + 0.3
 
 
-def qwen4_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv=None, ctx=None):
+def qwen4_tune(name, path, gpus=None, backend=None, vram_target_gb=None, kv=None, ctx=None, drafts=True):
     """auto_tune() for Qwen4, which only runs on a GPU: the longest context that fits."""
     gpu, kv = best_gpu(detect_gpus() if gpus is None else gpus), kv or "pro-q4"
     if backend == "cpu" or not gpu:
         raise UxError(f"{name} needs an NVIDIA GPU.", "Use qwen3-14b on the CPU, or see `nabi doctor`.")
     if not QWEN4_BIN.exists():
         raise UxError("The Qwen4 engine build/nabi_qwen4_cuda is not built.",
-                      "Release archives do not have it. Build it from the source tree as in docs/QWEN4_NABI_V5.md." if (ROOT / "RELEASE").is_file() else
+                      "The -cpu archive does not have it. Install the -cuda archive, which needs no compiler." if (ROOT / "RELEASE").is_file() else
                       f"Install a CUDA toolkit, then: cd {shlex.quote(str(ROOT))} && {qwen4_build_command(gpu['compute_cap'])}")
     # A file of another name is judged as the biggest published one.
     m = MODELS.get(name) if MODELS.get(name, {}).get("device_gb") else MODELS["qwen4-35b:2.9bit"]
     room = vram_target_gb or vram_target(gpu)
     if not ctx:
-        ctx = q4.POSITIONS
+        ctx = QWEN4_USUAL
         while ctx > QWEN4_LEAST and qwen4_need(m, ctx, kv) > room:
             ctx //= 2
     if qwen4_need(m, ctx, kv) > room:
         smaller = "qwen4-35b:2.25bit, or " if m is not MODELS["qwen4-35b:2.25bit"] else ""
         raise UxError(f"{name} with {ctx} positions needs about {qwen4_need(m, ctx, kv):.1f} GB of GPU memory, {gpu['name']} has {room:.1f} GB to use.",
                       f"Use {smaller}a smaller --ctx, or free GPU memory.")
-    return dict(backend="cuda", kv=kv, ctx=ctx, gpu=gpu, spec=False, notes=[] if ctx == q4.POSITIONS else [f"context {ctx}, what fits {gpu['name']}"])
+    return dict(backend="cuda", kv=kv, ctx=ctx, gpu=gpu, spec=False, drafts=drafts, notes=[] if ctx >= QWEN4_USUAL else [f"context {ctx}, what fits {gpu['name']}"])
 
 
 def tune_args(tune):
     """The settings as options of nabi_run.py and nabi_serve.py."""
     if "kv" in tune:
-        return ["--backend", "cuda", "--kv", tune["kv"], "--ctx", str(tune["ctx"])]
+        return ["--backend", "cuda", "--kv", tune["kv"], "--ctx", str(tune["ctx"])] + ["--drafts", "off"] * (not tune["drafts"])
     out = ["--backend", tune["backend"], "--kv-quant", tune["kv_quant"]]
     if tune.get("pro_kv"):
         out.append("--pro-kv")
@@ -402,7 +402,7 @@ def prepare(a):
     if q4.is_v5(path):
         if a.kv_quant or a.pro_kv:
             raise UxError("--kv-quant and --pro-kv are not for Qwen4.", "Use --kv pro-q4, pro-q8 or fp32.")
-        tune = qwen4_tune(name, path, backend=a.backend, vram_target_gb=a.vram_target_gb, kv=a.kv, ctx=a.ctx)
+        tune = qwen4_tune(name, path, backend=a.backend, vram_target_gb=a.vram_target_gb, kv=a.kv, ctx=a.ctx, drafts=not a.no_spec)
         for note in tune["notes"]:
             say(f"note: {note}")
         return name, path, tune

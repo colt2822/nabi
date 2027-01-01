@@ -42,6 +42,7 @@ names = {i: s.encode() for s, i in tok.special.items()}
 text = lambda ids: b"".join(names.get(i) or tok.decode_bytes(i) for i in ids).decode(errors="replace")
 options = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 fed, marks, start = [], [], 0
+stop = [tok.special[s] for s in ("<|im_end|>", "<|endoftext|>") if s in tok.special]
 say = lambda **r: print(json.dumps(r), flush=True)
 log = open(os.environ["FAKE_LOG"], "a")
 print(json.dumps(sys.argv[1:] + [os.environ["CUDA_VISIBLE_DEVICES"]]), file=log, flush=True)
@@ -53,38 +54,87 @@ def match(ids):
         return same
     return max([m for m in marks if m <= same and m < len(ids)], default=0)
 
-def answer(cached, out):
-    prompt, said = text(fed[:start]), fed[start:]
-    user = prompt.rpartition("<|im_start|>user\n")[2].partition("<|im_end|>")[0]
-    want = tok.encode(script.get(user, "unknown question"))
-    token = want[len(said)] if said == want[:len(said)] and len(said) < len(want) else tok.special["<|im_end|>"]
-    if out != "-":
-        with open(out, "wb") as f:  # zeros but for one
-            f.seek(4 * token)
-            f.write(struct.pack("<f", 9))
-            f.truncate(4 * %d)
-    say(token=token, cached=cached, fed=len(fed), seconds=0.001)
+class Row:
+    """Logits after the tokens `seen`: zeros but for one."""
+    def __init__(self, seen):
+        prompt, said = text(seen[:start]), seen[start:]
+        user = prompt.rpartition("<|im_start|>user\n")[2].partition("<|im_end|>")[0]
+        want = tok.encode(script.get(user, "unknown question"))
+        self.want = want[len(said)] if said == want[:len(said)] and len(said) < len(want) else tok.special["<|im_end|>"]
+        self.bias, self.refused, self.allowed = {}, set(), None
+    def edit(self, path):
+        if path == "-":
+            return
+        data = open(path, "rb").read()
+        n, kind, m = struct.unpack_from("<III", data)
+        assert len(data) == 12 + 8 * n + 4 * m and m <= %d // 2
+        for i, x in struct.iter_unpack("<If", data[12:12 + 8 * n]):
+            self.bias[i] = self.bias.get(i, 0) + x
+        ids = set(struct.unpack("<%%dI" %% m, data[12 + 8 * n:]))
+        if kind == 1:
+            self.allowed = ids if self.allowed is None else self.allowed & ids
+        if kind == 2:
+            self.refused |= ids
+    def pick(self):
+        ok = lambda i: i not in self.refused and (self.allowed is None or i in self.allowed) and self.bias.get(i, 0) > float("-inf")
+        other = next((i for i in (range(%d) if self.allowed is None else sorted(self.allowed)) if ok(i) and i != self.want and i not in self.bias), None)
+        if ok(self.want) and (9 + self.bias.get(self.want, 0) >= 0 or other is None):
+            return self.want
+        return -2 if other is None else other
+
+ids, said, rows = [], [], []  # the last pass: what was fed, the answers, their logits
+def keep(n):
+    global ids
+    if ids:
+        assert 1 <= n <= len(said)
+        fed.extend(ids[:n])
+        ids = []
 
 for line in sys.stdin:
     what, *a = line.split()
-    print(what, file=log, flush=True)
+    print(line.strip(), file=log, flush=True)
     if what == "forget":
-        fed, marks = [], []
+        fed, marks, ids, said = [], [], [], []
         say(cached=0)
-    if what in ("match", "open"):
-        ids = list(struct.unpack("<%%dI" %% (os.path.getsize(a[0]) // 4), open(a[0], "rb").read()))
-        cached = match(ids)
+    elif what == "sampler":
+        t, k, p, seed = float(a[0]), int(a[1]), float(a[2]), int(a[3])
+        say(temperature=t)
+    elif what == "keep":
+        keep(int(a[0]))
+        say(fed=len(fed))
+    elif what in ("match", "open"):
+        keep(len(said))
+        new = list(struct.unpack("<%%dI" %% (os.path.getsize(a[0]) // 4), open(a[0], "rb").read()))
+        cached = match(new)
         if what == "match":
             say(cached=cached)
             continue
-        if "crash" in text(ids):
+        if "crash" in text(new):
             sys.exit("out of memory")
-        marks = sorted({m for m in marks if m <= cached} | {int(c) for c in a[2:] if 16 <= int(c) < len(ids)})
-        fed, start = ids, len(ids)
-        answer(cached, a[1])
-    elif what == "next":
-        fed.append(int(a[0]))
-        answer(len(fed) - 1, a[1])
+        assert a[1] == "-", "no logits for the host"
+        marks = sorted({m for m in marks if m <= cached} | {int(c) for c in a[2:] if 16 <= int(c) < len(new)})
+        fed, start = new, len(new)
+        rows = [Row(new)]
+        said = [rows[0].pick()]
+        say(token=said[0], cached=cached, fed=len(fed), seconds=0.001)
+    elif what == "step":
+        assert int(a[0]) == said[int(a[1]) - 1], "not the token that was kept"
+        keep(int(a[1]))
+        ids, rows, said = [int(a[0])], [Row(fed + [int(a[0])])], []
+        rows[0].edit(a[3])
+        said.append(rows[0].pick())
+        while a[2] == "3" and len(ids) < 4 and said[-1] not in stop:  # every draft is right
+            ids.append(said[-1])
+            rows.append(Row(fed + ids))
+            said.append(rows[-1].pick())
+        say(tokens=said, drafted=3 if a[2] == "3" else 0, seconds=0.001)
+    elif what == "pick":
+        n = int(a[0])
+        rows[n].edit(a[2])
+        said = said[:n] + [rows[n].pick()]
+        say(tokens=said, drafted=0, seconds=0.001)
+    else:
+        sys.exit("what is " + what)
 '''
 
 SCRIPT = {"hi": "</think>Hello there.", "more": "</think>And more.", "think": "Let me see.</think>Done.", "quiet": "Just this.",
@@ -103,7 +153,7 @@ def write_model(d, name="qwen4_35b_a3b_65_35.nabi"):
     (d / name).write_bytes(b"NABIBIN1\x05\0\0\0" + bytes(500))
     (d / "qwen4_35b_a3b_25_75.ngram_q4").write_bytes(b"x")
     engine = d / "engine"
-    engine.write_text(FAKE % (sys.executable, str(ROOT / "tools"), q4.VOCAB))
+    engine.write_text(FAKE % (sys.executable, str(ROOT / "tools"), q4.VOCAB, q4.VOCAB))
     engine.chmod(0o755)
     return d / name
 
@@ -222,6 +272,54 @@ class Served(http.Http):
                 self.assertEqual(self.chat(*body["messages"])[0]["message"]["content"], "Just this.")
             self.assertEqual(self.chat(*body["messages"])[1], job.cuts[-1])
 
+    def sent(self, run):
+        """The commands that a request gave to the engine."""
+        before = len(self.log.read_text().splitlines())
+        run()
+        return [line.split() for line in self.log.read_text().splitlines()[before:]]
+
+    def test_drafts(self):
+        text = lambda **more: self.chat("weather", **more)[0]["message"]["content"]
+        before = self.get("/metrics?format=json")["draft_tokens"]
+        commands = self.sent(text)
+        after = self.get("/metrics?format=json")["draft_tokens"]
+        steps = [c for c in commands if c[0] == "step"]
+        self.assertTrue(steps and all(c[3:] == ["3", "-"] for c in steps))
+        self.assertGreater(after["accepted"], before["accepted"])
+        self.assertLess(after["accepted"] - before["accepted"], after["proposed"] - before["proposed"] + 1)
+        whole = text()
+        with mock.patch.object(self.server.backend, "spec", False):
+            commands = self.sent(lambda: self.assertEqual(text(), whole))
+        self.assertTrue(all(c[3] == "0" for c in commands if c[0] == "step"))
+        self.assertEqual(text(temperature=0.9), whole)                # drawn by the engine; the fake has one likely token
+        commands = self.sent(lambda: text(temperature=0.75, seed=7, top_p=0.5))
+        self.assertIn(["sampler", "0.75", "20", "0.5", "7"], commands)
+        # a penalty changes the logits of every token, so there are no drafts
+        commands = self.sent(lambda: text(frequency_penalty=0.1))
+        self.assertTrue(all(c[3] == "0" and c[4] != "-" for c in commands if c[0] == "step"))
+
+    def test_replies_that_end_inside_a_pass(self):
+        """The engine is ahead of the reply; the next turn goes on from what the client has."""
+        for most in range(1, 8):
+            self.chat("hi", cache_prompt=False)
+            reply, _ = self.chat("weather", max_tokens=most)
+            turn, _ = self.server.requests.chat({"messages": [{"role": "user", "content": "weather"}]})
+            body = [{"role": "user", "content": "weather"}, {"role": "assistant", "content": reply["message"]["content"]}, {"role": "user", "content": "quiet"}]
+            choice, cached = self.chat(*body)
+            self.assertEqual(choice["message"]["content"], "Just this.")
+            self.assertGreaterEqual(cached, turn.cuts[-1])
+        stopped = self.chat("weather", stop=["look"])[0]
+        self.assertEqual((stopped["finish_reason"], stopped["message"]["content"].removeprefix("</think>")), ("stop", "Let me "))
+        self.assertEqual(self.chat("quiet")[0]["message"]["content"], "Just this.")
+
+    def test_grammars_go_to_the_engine(self):
+        """A tool call starts inside a pass whose later tokens were chosen without the grammar."""
+        for temperature in (0, 0.8):
+            commands = self.sent(lambda: self.assertEqual(
+                self.chat("weather", tools=[WEATHER], temperature=temperature)[0]["finish_reason"], "tool_calls"))
+            self.assertTrue(any(c[0] == "step" and c[3] == "3" for c in commands))
+            self.assertEqual(any(c[0] == "step" and c[4] != "-" for c in commands), temperature > 0)
+
     def test_context_and_sampling(self):
         self.assertIn("the context holds 4096", self.chat("word " * 5000, status=400))
         for temperature in (0, 0.7):  # with and without logits
@@ -242,6 +340,8 @@ class CommandLine(unittest.TestCase):
             a = self.parse("--nabi", model)
             self.assertEqual((a.temperature, a.top_p, a.top_k), (1.0, 0.95, 20))
             self.assertIn("not available for Qwen4", self.parse("--nabi", model, "--batch-scheduler"))
+            self.assertIn("see --drafts", self.parse("--nabi", model, "--spec"))
+            self.assertEqual((a.drafts, self.parse("--nabi", model, "--drafts", "off").drafts), ("hybrid", "off"))
             self.assertIn("use --kv", self.parse("--nabi", model, "--pro-kv", "--kv-quant", "q8"))
             self.assertIn("is not built", self.failure(["--nabi", model, "--qwen4-engine", d + "/none"]))
         a = self.parse("--nabi", "other.nabi", "--kv", "pro-q8")
@@ -299,6 +399,9 @@ class Launcher(unittest.TestCase):
         for kw in (dict(backend="cpu"), dict(gpus=[])):
             with self.assertRaises(ux.UxError):
                 ux.qwen4_tune("qwen4-35b:2.9bit", self.model, **{"gpus": [self.gpu], **kw})
+        self.assertEqual(tune(25, ctx=1048576)["ctx"], 1048576)
+        self.assertIn("--drafts", ux.tune_args(tune(25, drafts=False)))
+        self.assertNotIn("--drafts", ux.tune_args(tune(25)))
         with mock.patch.object(ux, "QWEN4_BIN", self.home / "none"), self.assertRaises(ux.UxError) as e:
             tune(25)
         self.assertIn("make -B qwen4-cuda QWEN4_ARCH=89", str(e.exception))

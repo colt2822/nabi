@@ -1,8 +1,9 @@
 """Qwen4-35B-A3B for tools/nabi_serve.py: its chat format, its tool calls and the engine process. Standard library only.
 
 The model (.nabi version 5) runs in build/nabi_qwen4_cuda, which src/nabi_qwen4_cuda.cu describes. A server uses its commands
-match, open and next: the engine keeps the state of the conversation, so a prompt that goes on where the last one stopped,
-or that shares its first messages, only pays for what is new.
+match, open, step, pick and keep: the engine keeps the state of the conversation, so a prompt that goes on where the last one
+stopped, or that shares its first messages, only pays for what is new. Tokens are chosen on the card. No logits come to the host;
+a grammar or a penalty goes to the card instead.
 
 The chat format is that of encoding_qwen4.py next to the original weights. Unlike Qwen3, every prompt starts with the reasoning
 effort, reasoning of earlier turns stays in the prompt if the client sends it, and a tool call is
@@ -21,7 +22,9 @@ import ctypes as C
 import json
 import os
 import re
+import struct
 import subprocess
+import sys
 import tempfile
 from array import array
 from pathlib import Path
@@ -30,7 +33,8 @@ import nabi_grammar as ng
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "build" / "nabi_qwen4_cuda"
-VOCAB, POSITIONS = 248320, 524288
+VOCAB, POSITIONS = 248320, 1048576  # the positions the model declares
+SPEC = {"off": 0, "hybrid": 3}
 SAMPLING = dict(temperature=1.0, top_p=0.95, top_k=20)  # generation_config.json
 KV = ("pro-q4", "pro-q8", "fp32")
 THINK, END_THINK, CALL, END_CALL = "<think>", "</think>", "<tool_call>", "</tool_call>"
@@ -255,23 +259,33 @@ class EngineError(Exception):
     pass
 
 
+def find_cublas():
+    """The directory of pip's nvidia-cublas-cu12, or None. The engine finds the cuBLAS of a toolkit by itself."""
+    for base in sys.path:
+        if base and (Path(base) / "nvidia" / "cublas" / "lib" / "libcublas.so.12").is_file():
+            return str(Path(base) / "nvidia" / "cublas" / "lib")
+    return None
+
+
 class Engine:
     """build/nabi_qwen4_cuda as a child process. It answers every line with a line of JSON; its messages go to our stderr."""
 
-    def __init__(self, nabi, ngram=None, program=ENGINE, kv="pro-q4", max_seq=None, prewarm=True, env=None):
+    def __init__(self, nabi, ngram=None, program=ENGINE, kv="pro-q4", max_seq=None, prewarm=True, env=None, drafts=True):
         if not Path(program).is_file():
             raise EngineError(f"{program} is not built; see docs/QWEN4_NABI_V5.md")
         ngram = Path(ngram or sidecar(nabi))
         if not ngram.is_file():
             raise EngineError(f"{ngram}: the n-gram table of the model is missing")
         self.command = [str(program), "--nabi", str(nabi), "--ngram", str(ngram), "--kv", kv, "--prewarm-ngram", str(int(prewarm)),
-                        *(["--max-seq", str(max_seq)] if max_seq else [])]
-        # /dev/shm: a row of logits is a megabyte per token
+                        *(["--max-seq", str(max_seq)] if max_seq else []), *([] if drafts else ["--drafts", "0"])]
+        # /dev/shm: prompts, and with a grammar a list of token ids per token
         self.work = tempfile.TemporaryDirectory(prefix="nabi-qwen4-", dir="/dev/shm" if os.access("/dev/shm", os.W_OK) else None)
-        self.prompt, self.row = (os.path.join(self.work.name, name) for name in ("prompt.u32", "logits.f32"))
+        self.prompt, self.row, self.edit = (os.path.join(self.work.name, name) for name in ("prompt.u32", "logits.f32", "edit"))
         self.p, self.env = None, dict(os.environ if env is None else env)
         self.env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         self.env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+        if "NABI_CUBLAS" not in self.env and (cublas := find_cublas()):
+            self.env["NABI_CUBLAS"] = cublas
         try:
             self.start()
         except BaseException:
@@ -315,6 +329,32 @@ class Engine:
 
     def next(self, token, logits=None):
         return self.answer(self("next", token, self.row if logits is not None else "-"), logits)
+
+    def sampler(self, temperature, top_k, top_p, seed):
+        """For step() and pick(). The engine draws by seed and position, so a seed gives the same text with and without drafts."""
+        self("sampler", repr(float(temperature)), min(top_k, VOCAB), repr(float(top_p)), seed)
+
+    def write_edit(self, bias=None, mask=None):
+        """bias: {token: what to add to its logit}; mask: a nabi_grammar.Mask, sent as the shorter of its two lists. Returns the
+        word for a command."""
+        if not bias and mask is None:
+            return "-"
+        kind, ids = (0, array("I")) if mask is None else (1, mask.allowed) if 2 * len(mask) <= VOCAB else (2, mask.refused(VOCAB))
+        with open(self.edit, "wb") as f:
+            f.write(struct.pack("<III", len(bias or ()), kind, len(ids)) + b"".join(struct.pack("<If", i, x) for i, x in (bias or {}).items()))
+            ids.tofile(f)
+        return self.edit
+
+    def step(self, token, keep, spec=3, edit="-"):
+        """Feeds `token`, the last of the `keep` tokens that were right of the last answer. Answers with 1 to 4 tokens."""
+        return self("step", token, keep, spec, edit)
+
+    def pick(self, keep, attempt=0, edit="-"):
+        """Another choice for the token after the first `keep` ones of the last answer."""
+        return self("pick", keep, attempt, edit)["tokens"][-1]
+
+    def keep(self, count):
+        self("keep", count)
 
     def answer(self, r, logits):
         """logits: c_float array to fill. Without it the engine's own choice, the most likely token, is all there is."""
