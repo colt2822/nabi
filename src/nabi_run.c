@@ -14,6 +14,7 @@
 #include "nabi_tiered.h"
 #include "nabi_3bit_cpu.h"
 #include "nabi_ngram.h"
+#include "nabi_rope.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -295,6 +296,7 @@ struct nabi_run {
     nabi_lut *lut;
     int8_t *codes;
     float *ax, *inv_freq, *cos, *sin, *x, *h, *n, *qv, *kvec, *vvec, *out, *g, *u;
+    float mscale, grow;         /* factors of cos and sin, and of the queries at this position */
     float *key_sum, *query_sum; /* [kv] for the sketches */
     /* PRO-KV. While pos < PRO rows are not centered; the token that fills the window fits the
      * mean of each layer and stores the window again. Going back below PRO undoes that, so
@@ -549,6 +551,16 @@ static void rope(const nabi_run *r, float *x) {
     }
 }
 
+/* What depends on the position alone: the rotation, and the scale of the queries. */
+static void turn(nabi_run *r) {
+    for (size_t i = 0; i < r->dim / 2; i++) {
+        float angle = (float)r->pos * r->inv_freq[i];
+        r->cos[i] = cosf(angle) * r->mscale;
+        r->sin[i] = sinf(angle) * r->mscale;
+    }
+    r->grow = nabi_file_query_scale(nabi_file_info(r->file), r->pos);
+}
+
 static uint64_t mix64(uint64_t x) { /* splitmix64 */
     x += 0x9e3779b97f4a7c15u;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u;
@@ -705,6 +717,7 @@ static int attention(nabi_run *r, unsigned l) {
         if (w->norm[NORM_Q]) rms_norm(query, w->norm[NORM_Q], d, r->eps, query);
         if (sketch) axpy_scalar(1, query, r->query_sum + j / share * d, d);
         rope(r, query);
+        if (r->grow != 1) for (size_t i = 0; i < d; i++) query[i] *= r->grow;
     }
     int bad_query = 0;
     PARALLEL_FOR_OR(r->threads, bad_query)
@@ -824,11 +837,7 @@ static int project_k(nabi_run *r, const float *x, size_t cols, nabi_run_matrix *
 static int begin_token(nabi_run *r) {
     if (r->pos >= r->max_seq) return NABI_RUN_KV_FULL;
     if (r->pos % PAGE == 0 && open_page(r)) return NABI_RUN_KV_FULL;
-    for (size_t i = 0; i < r->dim / 2; i++) {
-        float angle = (float)r->pos * r->inv_freq[i];
-        r->cos[i] = cosf(angle);
-        r->sin[i] = sinf(angle);
-    }
+    turn(r);
     for (size_t p = 0; p < r->pages; p++) r->info[p].mass = 0;
     return NABI_RUN_OK;
 }
@@ -878,11 +887,7 @@ static int run_k(nabi_run *r, const uint32_t *tokens, int k, float *logits, int 
                 if (rc) return rc;
                 r->history[r->pos] = tokens[t];
             } else {
-                for (size_t i = 0; i < r->dim / 2; i++) {
-                    float angle = (float)r->pos * r->inv_freq[i];
-                    r->cos[i] = cosf(angle);
-                    r->sin[i] = sinf(angle);
-                }
+                turn(r);
             }
             memcpy(r->qv, r->bqv + (size_t)t * r->att, r->att * sizeof(float));
             memcpy(r->kvec, r->bkv + (size_t)t * r->kv, r->kv * sizeof(float));
@@ -1035,11 +1040,7 @@ static int step_layers(nabi_run *r, uint32_t token, float *logits, const uint8_t
     if (r->pos % PAGE == 0 && open_page(r)) return NABI_RUN_KV_FULL;
     r->history[r->pos] = token;
 
-    for (size_t i = 0; i < r->dim / 2; i++) {
-        float angle = (float)r->pos * r->inv_freq[i];
-        r->cos[i] = cosf(angle);
-        r->sin[i] = sinf(angle);
-    }
+    turn(r);
     for (size_t p = 0; p < r->pages; p++) r->info[p].mass = 0;
     decode_row(r->embed.dtype, r->embed.data + token * r->embed.row, r->hidden, r->x);
     for (unsigned l = 0; l < r->s.n_layers; l++)
@@ -1770,15 +1771,18 @@ nabi_run *nabi_run_open(const nabi_run_options *o, char *err, size_t len) {
         if (moe) TAKE(r->moe_scratch, moe_bytes);
 #undef TAKE
     }
+    r->mscale = nabi_file_rope(h, 0, r->inv_freq);
     for (size_t i = 0; i < r->dim / 2; i++) {
-        r->inv_freq[i] = (float)pow(h->rope_theta, -2.0 * (double)i / (double)r->dim);
         if (!isfinite(r->inv_freq[i])) {
             set_error(err, len, "the model file has a bad rope_theta (%g)", h->rope_theta);
             goto bad;
         }
     }
     if (r->pro)
-        for (size_t p = 0; p < r->max_seq; p++) nabi_kvq_turn(r->dim, p, r->inv_freq, r->turn + p * r->dim);
+        for (size_t p = 0; p < r->max_seq; p++) { /* what turn() does to a key at p */
+            nabi_kvq_turn(r->dim, p, r->inv_freq, r->turn + p * r->dim);
+            if (r->mscale != 1) for (size_t i = 0; i < r->dim; i++) r->turn[p * r->dim + i] *= r->mscale;
+        }
     nabi_run_reset(r);
     if (find_layers(r, err, len)) goto bad;
     if (o->backend && open_backend(r, o->backend, err, len)) goto bad;

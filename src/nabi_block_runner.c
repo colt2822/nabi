@@ -1,4 +1,4 @@
-/* Single-token dense decoder block (Qwen3, Llama 3, Mistral) on NABI panels, run in place from a mapped .nabi file.
+/* Single-token dense decoder block (Qwen3, Llama 3, Mistral, Ministral 3) on NABI panels, run in place from a mapped .nabi file.
  *
  *     h = x + O(attention(Q(n), K(n), V(n)))        n = input_layernorm(x)
  *     y = h + down(silu(gate(m)) * up(m))           m = post_attention_layernorm(h)
@@ -7,6 +7,7 @@
  * MLP is a mixture of experts, nabi3_moe_ffn(). */
 #include "nabi_block.h"
 #include "nabi_3bit_cpu.h"
+#include "nabi_rope.h"
 
 #include <fcntl.h>
 #include <float.h>
@@ -70,6 +71,16 @@ static const char *check_header(const nabi_file_header *h, uint64_t size) {
         h->kv_heads * h->head_dim % NABI_ROWS)
         return "dimensions do not fit 32x128 panels";
     if (!(h->rms_eps >= 0) || !(h->rope_theta > 0)) return "bad rms_eps or rope_theta";
+    if (h->flags & NABI_FILE_YARN) {
+        if (h->version == NABI_FILE_VERSION_MOE) return "YaRN and experts need the same header fields";
+        const double v[] = {h->rope_theta, h->yarn_factor, h->yarn_beta_fast, h->yarn_beta_slow,
+                            h->yarn_mscale, h->yarn_mscale_all_dim, h->query_beta};
+        for (size_t i = 0; i < sizeof v / sizeof *v; i++)
+            if (!(v[i] >= 0) || !isfinite((float)v[i])) return "bad YaRN parameters";
+        if (!h->yarn_original || !(h->rope_theta > 1) || !(h->yarn_factor >= 1) || !(h->yarn_beta_slow > 0) ||
+            !(h->yarn_beta_fast > h->yarn_beta_slow))
+            return "bad YaRN parameters";
+    }
     if (h->version == NABI_FILE_VERSION_MOE) { /* other versions never defined these fields */
         if (!h->num_experts || h->num_experts > NABI_MOE_EXPERTS_MAX || !h->num_experts_per_tok ||
             h->num_experts_per_tok > NABI_MOE_TOP_K_MAX || h->num_experts_per_tok > h->num_experts)
@@ -515,7 +526,8 @@ void nabi_cpu_pin_threads(int threads) {
 
 struct nabi_block {
     size_t hidden, inter, heads, kv_heads, head_dim, max_seq, pos;
-    float eps;
+    float eps, mscale;           /* mscale: of cos and sin; not 1 only with YaRN */
+    const nabi_file_header *head; /* for the scale of the queries */
     int hadamard;
     nabi_isa isa;
     void (*add_scaled)(const int16_t *, const uint16_t *, float, float *);
@@ -613,13 +625,13 @@ static void rope(const nabi_block *b, float *x) {
 /* Attention of the current token over positions 0..pos, itself included. */
 static int attention(nabi_block *b) {
     const size_t d = b->head_dim, n = b->pos + 1, share = b->heads / b->kv_heads;
-    const float scale = 1.0f / sqrtf((float)d);
+    const float scale = 1.0f / sqrtf((float)d), grow = nabi_file_query_scale(b->head, b->pos);
     uint8_t *kc = b->k_cache, *vc = b->v_cache;
 
     for (size_t i = 0; i < d / 2; i++) {
         float angle = (float)b->pos * b->inv_freq[i];
-        b->cos[i] = cosf(angle);
-        b->sin[i] = sinf(angle);
+        b->cos[i] = cosf(angle) * b->mscale;
+        b->sin[i] = sinf(angle) * b->mscale;
     }
     for (size_t j = 0; j < b->kv_heads; j++) {
         float *key = b->ktmp;
@@ -643,6 +655,7 @@ static int attention(nabi_block *b) {
         const uint8_t *values = vc + j / share * b->max_seq * b->kv_row;
         if (b->norm_q) rms_norm(query, b->norm_q, d, b->eps, query);
         rope(b, query);
+        if (grow != 1) for (size_t i = 0; i < d; i++) query[i] *= grow;
 
         float max = -INFINITY, total = 0;
         uint8_t qrow[34 * 16];
@@ -776,6 +789,7 @@ nabi_block *nabi_block_new(const nabi_file *f, unsigned layer, size_t max_seq, n
     b->head_dim = c->head_dim;
     b->max_seq = max_seq;
     b->eps = (float)c->rms_eps;
+    b->head = c;
     b->hadamard = (c->flags & NABI_FILE_HADAMARD) != 0;
     b->isa = isa;
     b->three = nabi_file_has_3bit(c);
@@ -823,8 +837,7 @@ nabi_block *nabi_block_new(const nabi_file *f, unsigned layer, size_t max_seq, n
         return NULL;
     }
     place(b, b->arena);
-    for (size_t i = 0; i < D / 2; i++)
-        b->inv_freq[i] = (float)pow(c->rope_theta, -2.0 * (double)i / (double)D);
+    b->mscale = nabi_file_rope(c, 0, b->inv_freq);
     return b;
 }
 

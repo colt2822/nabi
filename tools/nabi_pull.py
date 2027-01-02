@@ -3,6 +3,7 @@
 
     python3 tools/nabi_pull.py pull qwen4-35b            the default tag, qwen4-35b:2.9bit
     python3 tools/nabi_pull.py pull qwen4-35b:2.25bit    1.6 GB less, for cards with 20 GB or for more context
+    python3 tools/nabi_pull.py pull qwen4-35b:3.25bit    the best score on HumanEval, 1 GB more GPU memory than 2.9bit
     python3 tools/nabi_pull.py path qwen4-35b            the .nabi file of a downloaded model
     python3 tools/nabi_pull.py list
     python3 tools/nabi_pull.py rm qwen4-35b:2.25bit
@@ -41,6 +42,12 @@ QWEN4_29_FILES = {
     **{name: sha for name, sha in QWEN4_FILES.items() if not name.endswith(".nabi")},
 }
 
+# All routed experts at 3.25 bits.
+QWEN4_325_FILES = {
+    "qwen4_35b_a3b_100_0.nabi": "65001458dd6292c46cb58ea4d2f6a81ebb94ac6eac3c1eec5735fc6beb77b34e",
+    **{name: sha for name, sha in QWEN4_FILES.items() if not name.endswith(".nabi")},
+}
+
 # size_gb: the download. device_gb: GPU memory with the default KV cache; for Qwen4 that of 524,288 positions.
 # repo None: there is no public file yet, so the model can be listed but not pulled.
 # folder: where the files are, if not under the name itself.
@@ -48,6 +55,9 @@ MODELS = {
     "qwen3-14b": dict(name="Qwen3-14B, 3.25-bit", repo="colt2822/Qwen3-14B-NABI-3.25bit", tokenizer="Qwen/Qwen3-14B",
                       size="6.63 GB", size_gb=6.63, device_gb=6.01,
                       sha256="d214e3bee9b9bb15b45fc5aee91988c404d55ce413e49abd0aa5f0d1ea37bff4"),
+    "devstral-24b": dict(name="Devstral Small 2 24B, 3.25-bit", repo="colt2822/Devstral-Small-2-24B-NABI-3.25bit",
+                         tokenizer="colt2822/Devstral-Small-2-24B-NABI-3.25bit", size="10.12 GB", size_gb=10.12, device_gb=9.99,
+                         sha256="e8e2f24c1c6f13121ca3cf25f3ac5609a2770083be1f43acaab77dcd056fa0ab"),
     "qwen3-32b": dict(name="Qwen3-32B, 3.25-bit", repo="colt2822/Qwen3-32B-NABI-3.25bit", tokenizer="Qwen/Qwen3-32B",
                       size="13.94 GB", size_gb=13.94, device_gb=12.83,
                       sha256="b44af15f7e4e76ca6057eae36c01142e408b68df491d17b418af4b43cbd1cfb2"),
@@ -57,9 +67,8 @@ MODELS = {
                               size="23.96 GB", size_gb=23.96, device_gb=17.73, v5=QWEN4_FILES, folder="qwen4-35b-a3b"),
     "qwen4-35b:2.9bit": dict(name="Qwen4-35B-A3B, 65% of experts at 3.25 bits", repo="colt2822/Qwen4-35B-A3B-NABI-2.9bit",
                              size="25.57 GB", size_gb=25.57, device_gb=19.71, v5=QWEN4_29_FILES, folder="qwen4-35b-a3b-2.9bit"),
-    # Reserved: no such file has been made, so there is no size either.
-    "qwen4-35b:3.25bit": dict(name="Qwen4-35B-A3B, all experts at 3.25 bits", repo=None, size="-", size_gb=None, device_gb=None,
-                              v5={}, folder="qwen4-35b-a3b-3.25bit"),
+    "qwen4-35b:3.25bit": dict(name="Qwen4-35B-A3B, all experts at 3.25 bits", repo="colt2822/Qwen4-35B-A3B-NABI-3.25bit",
+                              size="26.98 GB", size_gb=26.98, device_gb=20.77, v5=QWEN4_325_FILES, folder="qwen4-35b-a3b-3.25bit"),
 }
 DEFAULT_TAG = {"qwen4-35b": "2.9bit"}
 OLD_NAMES = {"qwen4-35b-a3b": "qwen4-35b:2.25bit", "qwen4-35b-a3b-2.9bit": "qwen4-35b:2.9bit"}
@@ -158,11 +167,8 @@ def resolve_model(what):
 
 
 def unpublished(alias):
-    if alias == "qwen3-30b-a3b":
-        return UxError(f"{alias} has no public download yet.",
-                       "Use a local v4 file with `nabi run /path/to/model.nabi` and tokenizer.json beside it.")
-    return UxError(f"{alias} is a reserved tag without a public download yet.",
-                   f"Use one of: {', '.join(k for k in MODELS if MODELS[k]['repo'])}.")
+    return UxError(f"{alias} has no public download yet.",
+                   "Use a local v4 file with `nabi run /path/to/model.nabi` and tokenizer.json beside it.")
 
 
 def installed():

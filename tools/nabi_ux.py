@@ -2,7 +2,7 @@
 """nabi: check this machine, download a model, chat with it, serve it and measure it.
 
     nabi doctor                      what this machine can run, and how to fix what is missing
-    nabi pull qwen3-14b              download and verify a model; Qwen4 has tags: qwen4-35b:2.9bit (default), :2.25bit
+    nabi pull qwen3-14b              download and verify a model; Qwen4 has tags: qwen4-35b:2.9bit (default), :2.25bit, :3.25bit
     nabi run qwen3-14b               chat; add a prompt for one answer
     nabi serve qwen3-14b             Web UI, OpenAI and Ollama APIs
     nabi warm . --name project       save a Qwen4 prefix for run or serve --warm project
@@ -274,7 +274,7 @@ def explain_error(stderr_text, gpu_info=None):
         return two_lines(f"The GPU engine was built without code for {card}{f' (compute capability {cap})' if cap else ''}.",
                          f"Run {what} in {ROOT}, or add --backend cpu.")
     if has(r"not the tokenizer of|unsupported dimensions|unsupported arch|control tokens of no known chat"):
-        return two_lines("This model's architecture is not supported. NaBi runs Qwen3, Llama 3 and Mistral 7B v0.3 models.",
+        return two_lines("This model's architecture is not supported. NaBi runs Qwen3, Llama 3, Mistral 7B v0.3 and Devstral Small 2 models.",
                          "Use a supported model, such as `nabi pull qwen3-14b`, with the tokenizer.json of its own base model.")
     if has(r"CUDA_ERROR_OUT_OF_MEMORY|cuda.*out of memory|bytes free, \d+ are needed|insufficient VRAM"
            r"|does not fit in \d+ bytes|more than the budget|behind PCIe"):

@@ -43,7 +43,8 @@ from collections import Counter
 import nabi_arch
 from nabi_format import (ALIGN, BF16, CODES3, COLS, ENDIAN, ENTRY, F16, F32, HADAMARD, HEADER, MAGIC, MOE_AT, MOE_FIELDS,
                          MOE_HEADER, NO_QK_NORM, P3125, P3250, PANEL3, PANEL_BYTES, PANELS, Q4_0, Q8_0, ROWS, TIED_EMBED,
-                         VERSION, VERSION3, VERSION_MOE, align, norms, projections, routers, valid_v3_count)
+                         VERSION, VERSION3, VERSION_MOE, YARN, YARN_AT, YARN_FIELDS, YARN_FLAG, align, norms, projections, routers,
+                         valid_v3_count, yarn_problem)
 
 DTYPE_NAMES = {PANELS: "PANELS", P3125: "P3125", P3250: "P3250", F32: "F32", F16: "F16", BF16: "BF16", Q4_0: "Q4_0", Q8_0: "Q8_0"}
 FLOATS = {F32: (4, 0x7F800000), F16: (2, 0x7C00), BF16: (2, 0x7F80)}  # width, exponent mask
@@ -94,6 +95,12 @@ def check_header(h, size):
         out.append(f"header: dimensions do not fit {ROWS}x{COLS} panels")
     if not 0 <= h["rms_eps"] < math.inf or not 0 < h["rope_theta"] < math.inf:
         out.append(f"header: bad rms_eps {h['rms_eps']} or rope_theta {h['rope_theta']}")
+    if h["flags"] & YARN_FLAG and h["version"] == VERSION_MOE:
+        out.append("header: YaRN and experts need the same header fields")
+    if h.get("yarn"):
+        problem = yarn_problem(h["yarn"]) or (None if h["rope_theta"] > 1 else "YaRN needs rope_theta above 1")
+        if problem:
+            out.append(f"header: {problem}")
     if moe:
         n, top_k, inter = (h[k] for k in MOE_FIELDS)
         if not 1 <= top_k <= min(n, MAX_TOP_K) or n > MAX_EXPERTS:
@@ -501,14 +508,17 @@ def audit(f, size, report, data, sha, verify):
     moe = h["version"] == VERSION_MOE
     if moe:
         h.update(zip(MOE_FIELDS, MOE_HEADER.unpack_from(head, MOE_AT)))
-    report["flags"] = [n for bit, n in ((HADAMARD, "hadamard"), (TIED_EMBED, "tied_embed"), (NO_QK_NORM, "no_qk_norm")) if h["flags"] & bit]
+    report["flags"] = [n for bit, n in ((HADAMARD, "hadamard"), (TIED_EMBED, "tied_embed"), (NO_QK_NORM, "no_qk_norm"),
+                                       (YARN_FLAG, "yarn")) if h["flags"] & bit]
+    if h["flags"] & YARN_FLAG and not moe:
+        h["yarn"] = dict(zip(YARN_FIELDS, YARN.unpack_from(head, YARN_AT)))
     header_errors = check_header(h, size)
     errors += header_errors
-    if h["flags"] & ~(HADAMARD | TIED_EMBED | NO_QK_NORM):
+    if h["flags"] & ~(HADAMARD | TIED_EMBED | NO_QK_NORM | YARN_FLAG):
         warnings.append(f"header: unknown flags {h['flags']:#x}")
     if moe and any(head[MOE_AT + MOE_HEADER.size:]):
         errors.append("header: reserved bytes are not zero")  # nabi_file_open() refuses them in version 4
-    elif not moe and any(head[MOE_AT:]):
+    elif not moe and any(head[YARN_AT + (YARN.size if "yarn" in h else 0):]):
         warnings.append("header: reserved bytes are not zero")
     if h["version"] not in (VERSION, VERSION3, VERSION_MOE) or (h["endian"], h["header_bytes"], h["tensor_bytes"]) != (ENDIAN, HEADER.size, ENTRY.size):
         return  # the table cannot be interpreted
@@ -617,6 +627,8 @@ def to_ascii(r, per_tensor=False):
                 "  " + ", ".join(f"{k} {h[k]}" for k in HEADER_FIELDS[15:19])]
         if h.get("num_experts"):
             out.append("  " + ", ".join(f"{k} {h[k]}" for k in MOE_FIELDS))
+        if "yarn" in h:
+            out.append("  YaRN: " + ", ".join(f"{k} {v:g}" for k, v in h["yarn"].items()))
         if "format" in r:
             f = r["format"]
             out.append(f"  {f['bits_per_weight']:g} bits per weight, activations rounded to [-{f['activation_max']}, {f['activation_max']}]")
@@ -687,7 +699,7 @@ def arch_main(argv):
             h = report["header"]
             if not has_3bit(h) or a.panel_bytes:
                 ap.error("expected a v3 or v4 file without a panel size override")
-            # Scaling and window policy cannot be recovered from a binary header.
+            # A window policy cannot be recovered from a binary header, nor a scaling other than YaRN.
             meta = dict(header=h, qk_norm=not h["flags"] & NO_QK_NORM, candidates=nabi_arch.matching_profiles(h),
                         cache_policy="full context (window unknown)")
             weights = sum(t["bytes"] for t in report["tensors"])

@@ -159,10 +159,12 @@ def silu(v):
     return v / (1 + math.exp(-v))
 
 
-def reference(m, tokens, qk_norm=None, theta=None):
-    """Logits after each token. qk_norm and theta replace those of the model, to see that they matter."""
+def reference(m, tokens, qk_norm=None, theta=None, scaling=None):
+    """Logits after each token. qk_norm and theta replace those of the model, to see that they matter.
+    scaling: (frequencies, factor of cos and sin, position -> factor of the queries)."""
     qk_norm, theta = m.qk_norm if qk_norm is None else qk_norm, theta or m.theta
     d, w, dim = m.d, m.w, m.d["head_dim"]
+    freqs, mscale, grow = scaling or ([theta ** (-2 * i / dim) for i in range(dim // 2)], 1, lambda pos: 1)
     caches, out = [[] for _ in range(d["n_layers"])], []
 
     def heads(x, pos, weight):
@@ -175,8 +177,8 @@ def reference(m, tokens, qk_norm=None, theta=None):
                 v = rms_norm(v, weight or [1.0] * dim, m.eps)
             half, turned = dim // 2, [0.0] * dim
             for i in range(half):
-                angle = pos * theta ** (-2 * i / dim)
-                c, s = math.cos(angle), math.sin(angle)
+                angle = pos * freqs[i]
+                c, s = math.cos(angle) * mscale, math.sin(angle) * mscale
                 turned[i], turned[i + half] = v[i] * c - v[i + half] * s, v[i + half] * c + v[i] * s
             done.append(turned)
         return done
@@ -190,6 +192,7 @@ def reference(m, tokens, qk_norm=None, theta=None):
             cache.append((heads(k, pos, w.get(p + "self_attn.k_norm")), heads(v, None, None)))
             attention = []
             for j, query in enumerate(heads(q, pos, w.get(p + "self_attn.q_norm"))):
+                query = [v * grow(pos) for v in query]
                 j //= d["heads"] // d["kv_heads"]
                 score = [sum(map(float.__mul__, query, key[j])) / math.sqrt(dim) for key, _ in cache]
                 share = [math.exp(s - max(score)) for s in score]
@@ -345,7 +348,8 @@ class ForwardTests(unittest.TestCase):
     def test_flags_that_contradict_the_file_are_refused(self):
         without, with_norms = Model(False, 5e5, dense=False), Model(True, 5e5, dense=False)
         for model, flags, message in ((without, fmt.HADAMARD, "q_norm.weight: missing"),
-                                      (without, fmt.HADAMARD | fmt.NO_QK_NORM | 8, "unknown flags")):
+                                      (without, fmt.HADAMARD | fmt.NO_QK_NORM | 16, "unknown flags"),
+                                      (without, fmt.HADAMARD | fmt.NO_QK_NORM | fmt.YARN_FLAG, "bad YaRN parameters")):
             model.write(self.path, flags)
             with self.assertRaisesRegex(nr.RunError, message):
                 self.engine()

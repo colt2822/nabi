@@ -93,7 +93,7 @@ class Doctor(Case):
         self.assertEqual((where(r)["qwen3-14b"], where(r)["qwen3-32b"], r["gpu_ready"]), ("gpu", None, True))
         self.assertEqual(r["recommended"], ["qwen3-14b"])
         r = self.report([gpu("RTX 4090", 25.77, 25, "8.9")])
-        self.assertEqual(r["recommended"], ["qwen3-14b", "qwen3-32b"])  # never a model without a download
+        self.assertEqual(r["recommended"], ["qwen3-14b", "devstral-24b", "qwen3-32b"])  # never a model without a download
         self.assertEqual(where(r)["qwen4-35b:2.9bit"], "gpu")
         cpu = self.report([], ram=128)
         self.assertEqual(where(cpu)["qwen3-14b"], "cpu")
@@ -212,16 +212,30 @@ class Store(Case):
     def test_qwen4_tags(self):
         for alias, name, folder, repo, table in (
                 ("qwen4-35b:2.25bit", "qwen4-35b:2.25bit", "qwen4-35b-a3b", "colt2822/Qwen4-35B-A3B-NABI-2.25bit", ux.QWEN4_FILES),
-                ("qwen4-35b", "qwen4-35b:2.9bit", "qwen4-35b-a3b-2.9bit", "colt2822/Qwen4-35B-A3B-NABI-2.9bit", ux.QWEN4_29_FILES)):
+                ("qwen4-35b", "qwen4-35b:2.9bit", "qwen4-35b-a3b-2.9bit", "colt2822/Qwen4-35B-A3B-NABI-2.9bit", ux.QWEN4_29_FILES),
+                ("qwen4-35b:3.25bit", "qwen4-35b:3.25bit", "qwen4-35b-a3b-3.25bit", "colt2822/Qwen4-35B-A3B-NABI-3.25bit", pull.QWEN4_325_FILES)):
             with self.subTest(alias):
                 self.qwen4_pull(alias, name, self.models / folder, repo, table)
         same = {"qwen4-35b": "2.9bit", "qwen4-35b:latest": "2.9bit", "qwen4-35b-a3b": "2.25bit", "qwen4-35b-a3b-2.9bit": "2.9bit"}
         for alias, tag in same.items():
             self.assertEqual(pull.canonical(alias), "qwen4-35b:" + tag)
         self.assertEqual((pull.canonical("qwen3-14b:latest"), pull.canonical("my-own")), ("qwen3-14b", "my-own"))
-        for alias, text in (("qwen4-35b:3.25bit", "reserved tag"), ("qwen4-35b:9bit", "no tag '9bit'"), ("qwen3-14b:x", "no tags"),
+        for alias, text in (("qwen4-35b:9bit", "no tag '9bit'"), ("qwen3-14b:x", "no tags"),
                             ("qwen4-35b:../x", "no tag"), ("other:tag", "not a model name")):
             self.assertIn(text, self.nabi("pull", alias, "--dry-run", status=1)[1])
+
+    def test_published_files_of_0_5_1(self):
+        """Names and digests as in the SHA256SUMS of the two repositories."""
+        self.assertEqual(pull.MODELS["qwen4-35b:3.25bit"]["v5"], {
+            "qwen4_35b_a3b_100_0.nabi": "65001458dd6292c46cb58ea4d2f6a81ebb94ac6eac3c1eec5735fc6beb77b34e",
+            "qwen4_35b_a3b_25_75.ngram_q4": "f8b4b4f8b548316576006582dfb7696f9933d46a2984f8eb254989a730acf19c",
+            "tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"})
+        sha = "e8e2f24c1c6f13121ca3cf25f3ac5609a2770083be1f43acaab77dcd056fa0ab"
+        self.assertEqual(pull.MODELS["devstral-24b"]["sha256"], sha)
+        dry = self.nabi("pull", "devstral-24b", "--dry-run")[0]
+        for text in ("colt2822/Devstral-Small-2-24B-NABI-3.25bit --include '*.nabi'",
+                     "colt2822/Devstral-Small-2-24B-NABI-3.25bit tokenizer.json", sha, str(self.models / "devstral-24b")):
+            self.assertIn(text, dry)
 
     def qwen4_pull(self, alias, name, folder, repo, table):
         dry = self.nabi("pull", alias, "--dry-run")[0]

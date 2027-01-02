@@ -1076,7 +1076,7 @@ int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len)
         }
         e->track = 2;
         shape.kv_budget_bytes = (uint64_t)o->hot_tokens / PAGE * h->n_layers * 2 * h->kv_heads * kv_block(e->kv_quant);
-        if (h->max_positions && shape.max_seq > h->max_positions &&
+        if (h->max_positions && shape.max_seq > h->max_positions && !(h->flags & NABI_FILE_YARN) &&
             shape.max_seq <= (uint64_t)NABI_CUDA_MAX_STRETCH * h->max_positions) {
             e->stretched = true;
             shape.max_positions = (uint32_t)shape.max_seq;
@@ -1138,7 +1138,7 @@ int open_engine(nabi_cuda *e, const nabi_cuda_options *o, char *err, size_t len)
     e->rope_limit = h->max_positions ? h->max_positions : NABI_KV_MAX_PAGES * PAGE;
     if (o->hot_tokens) e->rope_limit = std::max(e->rope_limit, e->max_seq);
     e->inv_freq.resize(DIM / 2);
-    e->mscale = nabi_rope_init(h->rope_theta, DIM, h->max_positions, e->stretched ? e->max_seq : 0, e->inv_freq.data());
+    e->mscale = nabi_file_rope(h, e->stretched ? e->max_seq : 0, e->inv_freq.data());
     /* Same turns as place_token(), shared across all layers and heads. */
     for (size_t p = 0; p < e->d.turns;) {
         const size_t n = std::min(e->d.turns - p, STAGING / sizeof(rotation));
@@ -1257,6 +1257,7 @@ void place_token(nabi_cuda *e, uint32_t t, uint32_t token, step_info *info, uint
     info->slot[j] = (uint32_t)(p % PAGE);
     if (p % PAGE == PAGE - 1) e->info[p / PAGE].complete = 1;
     make_turn(e, p + e->rope_shift, info->cos[j], info->sin[j]);
+    info->grow[j] = nabi_file_query_scale(nabi_file_info(e->file), p + e->rope_shift);
     const uint8_t *from = e->embed + token * row;
     if (e->embed_dtype == NABI_DTYPE_Q4_0) memcpy(rows + t * row, from, row);
     else decode_row(e->embed_dtype, from, e->d.hidden, (float *)rows + t * e->d.hidden);

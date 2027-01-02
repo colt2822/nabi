@@ -12,7 +12,7 @@ else:
     import nabi_format as fmt
 
 QK_NORMS = {"self_attn.q_norm", "self_attn.k_norm"}
-FAMILIES = {"qwen3", "llama", "mistral", "ministral"}
+FAMILIES = {"qwen3", "llama", "mistral", "ministral", "ministral3"}
 DIMS = dict(n_layers="num_hidden_layers", hidden="hidden_size", intermediate="intermediate_size",
             heads="num_attention_heads", kv_heads="num_key_value_heads", head_dim="head_dim",
             vocab="vocab_size", max_positions="max_position_embeddings")
@@ -45,6 +45,31 @@ class LlamaScaling:
 
 
 @dataclass(frozen=True)
+class YarnScaling:
+    """YaRN as in Ministral 3. llama_4_scaling_beta > 0 also scales the queries by position."""
+    factor: float
+    original_max_position_embeddings: int
+    beta_fast: float
+    beta_slow: float
+    mscale: float
+    mscale_all_dim: float
+    llama_4_scaling_beta: float
+    rope_type: str = "yarn"
+
+    def __post_init__(self):
+        positive("original_max_position_embeddings", self.original_max_position_embeddings)
+        for k in ("factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim"):
+            positive(k, getattr(self, k), integer=False)
+        if self.llama_4_scaling_beta != 0:
+            positive("llama_4_scaling_beta", self.llama_4_scaling_beta, integer=False)
+        if self.rope_type != "yarn" or self.factor < 1 or self.beta_fast <= self.beta_slow:
+            raise ValueError("invalid yarn rope_scaling")
+
+
+SCALINGS = {"llama": LlamaScaling, "ministral3": YarnScaling}
+
+
+@dataclass(frozen=True)
 class Architecture:
     family: str
     n_layers: int
@@ -58,7 +83,7 @@ class Architecture:
     rms_eps: float
     rope_theta: float
     tied: bool = False
-    rope_scaling: LlamaScaling | None = None
+    rope_scaling: LlamaScaling | YarnScaling | None = None
     sliding_window: int | None = None
     layer_types: tuple[str, ...] | None = None
 
@@ -67,10 +92,17 @@ class Architecture:
         return self.family == "qwen3"
 
     @property
+    def yarn(self):
+        """The YaRN fields of the header, or None."""
+        if not isinstance(self.rope_scaling, YarnScaling):
+            return None
+        return {k: getattr(self.rope_scaling, k) for k in fmt.YARN_FIELDS}
+
+    @property
     def unsupported(self):
         """What the engines would compute differently, because the header cannot say it."""
         out = []
-        if self.rope_scaling:
+        if self.rope_scaling and not self.yarn:
             out.append(f"{self.rope_scaling.rope_type} rope_scaling")
         if self.sliding_window and self.sliding_window < self.max_positions and (
                 self.layer_types is None or "sliding_attention" in self.layer_types):
@@ -79,10 +111,11 @@ class Architecture:
 
     def header(self):
         """Only fields with a representation in the existing binary header."""
-        flags = (fmt.TIED_EMBED if self.tied else 0) | (0 if self.qk_norm else fmt.NO_QK_NORM)
+        flags = ((fmt.TIED_EMBED if self.tied else 0) | (0 if self.qk_norm else fmt.NO_QK_NORM)
+                 | (fmt.YARN_FLAG if self.yarn else 0))
         return dict(version=fmt.VERSION3, flags=flags,
                     rms_eps=self.rms_eps, rope_theta=self.rope_theta,
-                    **{key: getattr(self, key) for key in DIMS})
+                    **{key: getattr(self, key) for key in DIMS}, **({"yarn": self.yarn} if self.yarn else {}))
 
     def metadata(self):
         return dict(header=self.header(), family=self.family, qk_norm=self.qk_norm,
@@ -105,7 +138,7 @@ class Architecture:
             if rows % fmt.ROWS or cols % fmt.COLS:
                 raise ValueError(f"{name} shape {rows}x{cols} does not fit .nabi panels")
         if self.rope_scaling is not None:
-            if self.family != "llama" or not isinstance(self.rope_scaling, LlamaScaling):
+            if type(self.rope_scaling) is not SCALINGS.get(self.family):
                 raise ValueError("unsupported rope_scaling")
             if self.rope_scaling.original_max_position_embeddings >= self.max_positions:
                 raise ValueError("original context must be shorter than scaled context")
@@ -142,6 +175,9 @@ def _profiles():
         sliding_window=32768, layer_types=("full_attention", *("sliding_attention",) * 3) * 9)
     profiles["mistral-24b"] = Architecture("mistral", 40, 5120, 32768, 32, 8, 128, 131072,
                                             32768, 1e-5, 1_000_000)
+    profiles["devstral-small-2-24b"] = Architecture(  # its text model
+        "ministral3", 40, 5120, 32768, 32, 8, 128, 131072, 393216, 1e-5, 1e8,
+        rope_scaling=YarnScaling(48.0, 8192, 32.0, 1.0, 1.0, 1.0, 0.1))
     return profiles
 
 
@@ -153,6 +189,11 @@ def from_hf_config(config):
     if not isinstance(config, dict):
         raise ValueError("expected a config object")
     family = config.get("model_type")
+    if family == "mistral3":  # a vision-language wrapper, of which a .nabi file holds the text model
+        text = config.get("text_config")
+        if not isinstance(text, dict) or text.get("model_type") not in ("mistral", "ministral3"):
+            raise ValueError("unsupported text_config")
+        return from_hf_config(dict(dict(tie_word_embeddings=config.get("tie_word_embeddings", False)), **text))
     if family is None:
         classes = config.get("architectures")
         if isinstance(classes, list) and classes and isinstance(classes[0], str):
@@ -190,10 +231,11 @@ def from_hf_config(config):
     if rope.get("rope_type", "default") != "default":
         scaling = rope
     if scaling is not None:
-        if not isinstance(scaling, dict) or scaling.get("rope_type", scaling.get("type")) != "llama3":
+        cls = SCALINGS.get(family, LlamaScaling)
+        fields = cls.__dataclass_fields__
+        if not isinstance(scaling, dict) or scaling.get("rope_type", scaling.get("type")) != fields["rope_type"].default:
             raise ValueError("unsupported rope_scaling")
-        scaling = LlamaScaling(**{k: scaling.get(k) for k in (
-            "factor", "original_max_position_embeddings", "low_freq_factor", "high_freq_factor")})
+        scaling = cls(**{k: scaling.get(k) for k in fields if k != "rope_type"})
     window = config.get("sliding_window")
     enabled = config.get("use_sliding_window", window is not None)
     if type(enabled) is not bool or (enabled and window is None):
@@ -235,9 +277,10 @@ def map_tensor_name(name, arch):
 
 
 def matching_profiles(header):
-    """Shape candidates only. The binary format says whether there are QK norms, not which family it is."""
+    """Shape candidates only. The binary format says whether there are QK norms and YaRN, not which family it is."""
     return [name for name, arch in PROFILES.items()
             if not header.get("num_experts")  # every profile is dense
+            and arch.yarn == header.get("yarn")
             and all(header[k] == getattr(arch, k) for k in DIMS if k != "max_positions")
             and arch.qk_norm == (not header["flags"] & fmt.NO_QK_NORM)]
 

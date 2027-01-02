@@ -87,7 +87,9 @@ struct job {
 struct step_info {
     float cos[KMAX][DIM / 2], sin[KMAX][DIM / 2];
     uint32_t frame[KMAX], slot[KMAX]; /* where each new position goes */
+    float grow[KMAX]; /* the queries of a position are multiplied by this after RoPE; 1 without NABI_FILE_YARN */
 };
+static_assert(sizeof(step_info) % 16 == 0, "the page list and rows after it stay aligned");
 
 struct sampled {
     uint32_t id, bad; /* bad: a logit was NaN or +infinity */
@@ -472,7 +474,7 @@ __device__ __forceinline__ void finish_head(const gemv_args &a, const float *x_i
     if (kind == 0) {
         float *q = a.q + (t * a.kv.heads + head) * DIM + lane;
 #pragma unroll
-        for (int j = 0; j < 4; j++) q[32 * j] = x[j];
+        for (int j = 0; j < 4; j++) q[32 * j] = x[j] * a.step->grow[t]; /* x * 1 has the bits of x */
     } else {
         const size_t index = (size_t)a.layer * 2 * a.kv.kv_heads + head - a.kv.heads;
         put_kv(a.kv, a.step->frame[t], index, a.step->slot[t], x, lane);

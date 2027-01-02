@@ -52,7 +52,8 @@ enum {
     NABI_FILE_HADAMARD = 1,   /* y = Q (H x), H = orthonormal Sylvester order 128 */
     NABI_FILE_TIED_EMBED = 2, /* lm_head is model.embed_tokens.weight */
     NABI_FILE_NO_QK_NORM = 4, /* no q_norm and k_norm tensors: Llama 3, Mistral */
-    NABI_FILE_FLAGS = 7,      /* all of the above; nabi_file_open() refuses any other */
+    NABI_FILE_YARN = 8,       /* the yarn_* fields and query_beta of the header apply: Ministral 3, Devstral Small 2 */
+    NABI_FILE_FLAGS = 15,     /* all of the above; nabi_file_open() refuses any other */
 
     NABI_DTYPE_PANELS = 1,
     NABI_DTYPE_F32 = 2,
@@ -77,11 +78,19 @@ typedef struct {
     double rms_eps, rope_theta;
     uint32_t panel_rows, panel_cols, panel_bytes, align;
     uint32_t toc_crc32;
+    /* Version 4, or versions 1 and 3 with NABI_FILE_YARN. Without either, all of this is 0. */
     union {
-        uint8_t reserved[132]; /* versions 1 and 3: 0 */
+        uint32_t num_experts;
+        uint32_t yarn_original; /* original_max_position_embeddings */
+    };
+    union { /* in two parts, so that the doubles are aligned */
         struct { /* version 4 */
-            uint32_t num_experts, num_experts_per_tok, moe_intermediate;
+            uint32_t num_experts_per_tok, moe_intermediate;
             uint8_t moe_reserved[120]; /* 0, and nabi_file_open() insists on it */
+        };
+        struct { /* NABI_FILE_YARN: the rope_parameters of the model's config; see nabi_rope.h */
+            double yarn_factor, yarn_beta_fast, yarn_beta_slow, yarn_mscale, yarn_mscale_all_dim;
+            double query_beta; /* llama_4_scaling_beta: queries grow with their position; 0 = no */
         };
     };
 } nabi_file_header;
@@ -94,6 +103,8 @@ typedef struct {
 } nabi_file_tensor;
 
 _Static_assert(sizeof(nabi_file_header) == 256, "header is 256 bytes");
+_Static_assert(offsetof(nabi_file_header, yarn_original) == 124 && offsetof(nabi_file_header, yarn_factor) == 128 &&
+               offsetof(nabi_file_header, num_experts) == 124, "the fields after toc_crc32 start at byte 124");
 _Static_assert(sizeof(nabi_file_tensor) == 128, "tensor entry is 128 bytes");
 
 /* 3-bit panels and INT8 activations. */

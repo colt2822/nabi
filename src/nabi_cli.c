@@ -631,14 +631,16 @@ static int open_cuda(cuda_api *g, const options *o, nabi_run_memory *m, nabi_fil
         shape.num_experts_per_tok = h->num_experts_per_tok;
         shape.moe_intermediate = h->moe_intermediate;
     }
+    /* A file with YaRN has its full range already. */
+    const uint64_t stretch = h->flags & NABI_FILE_YARN ? 1 : NABI_CUDA_MAX_STRETCH;
     nabi_file_close(f);
     nabi_cuda_vram v = {0};
     const uint64_t positions = shape.max_positions;
     if (o->hot_tokens) {
         if (!shape.max_seq) shape.max_seq = positions ? positions : o->hot_tokens;
-        if (positions && shape.max_seq > NABI_CUDA_MAX_STRETCH * positions)
+        if (positions && shape.max_seq > stretch * positions)
             return complain("--max-seq is above %llu, %d times the positions of this model",
-                            (unsigned long long)(NABI_CUDA_MAX_STRETCH * positions), NABI_CUDA_MAX_STRETCH);
+                            (unsigned long long)(stretch * positions), (int)stretch);
         if (positions && shape.max_seq > positions) shape.max_positions = (uint32_t)shape.max_seq;
         const uint64_t row = o->kv_quant == NABI_CUDA_KV_Q4 ? 72 : o->kv_quant ? 136 : 256; /* per head and position */
         shape.kv_budget_bytes = o->hot_tokens * shape.n_layers * 2 * shape.kv_heads * row;

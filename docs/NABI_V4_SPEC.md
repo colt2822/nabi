@@ -2,6 +2,7 @@
 
 **Draft format.** The engine reads local Qwen3-MoE files. The format may change before publication.
 [Version 3](NABI_V3_SPEC.md) remains frozen. Its reserved bytes are zero and old readers refuse version 4.
+The flag `NABI_FILE_YARN` of version 3 uses the same header bytes as the expert fields, so a version 4 file must not have it.
 
 Version 4 uses Qwen3-MoE blocks in every layer. It preserves the version 3 layout, tensor table,
 checksums, dtypes, 3-bit panels and INT8 activations except for the changes below. A single file

@@ -161,6 +161,11 @@ class Header(C.Structure):
                 ("panel_rows", u32), ("panel_cols", u32), ("panel_bytes", u32), ("align", u32),
                 ("toc_crc32", u32), ("num_experts", u32), ("num_experts_per_tok", u32), ("moe_intermediate", u32)]
 
+    @property
+    def stretched_positions(self):
+        """The largest max_seq with hot tokens: a file with YaRN of its own (NABI_FILE_YARN) has its full range already."""
+        return self.max_positions * (1 if self.flags & 8 else CudaEngine.MAX_STRETCH)
+
 
 class CudaVram(C.Structure):  # include/nabi_cuda_engine.h
     _fields_ = [(n, u64) for n in ("panels", "norms", "head", "overlay", "scratch", "kv", "kv_page", "kv_frames",
@@ -713,7 +718,7 @@ class CudaEngine(Engine):
     def __init__(self, nabi, library, kv_budget=240_000_000, max_seq=0, vram_budget=0, kv_quant="fp16", track_pages=False, hot_tokens=0,
                  draft_model=None, pro_kv=False):
         """hot_tokens replaces kv_budget and allows max_seq to exceed the VRAM capacity.
-        Above max_positions the tiered engine uses YaRN up to MAX_STRETCH times."""
+        Above max_positions the tiered engine uses YaRN up to MAX_STRETCH times, unless the file has YaRN of its own."""
         self._run = self.bitrip = self.hook_error = None
         self._busy, self.pos, self.spec_stats = False, 0, None
         h = read_header(nabi)
@@ -1129,12 +1134,14 @@ class Tokenizer:
 
     @staticmethod
     def expand(regex, category):
-        """Replace \\p{L}, \\p{M}, \\p{N}, which `re` lacks, by character ranges."""
-        ranges = {k: [] for k in "LMN" if f"\\p{{{k}}}" in regex}
+        """Replace \\p{L}, \\p{Lu} and the like, which `re` lacks, by character ranges."""
+        ranges = {k.split("}")[0]: [] for k in regex.split("\\p{")[1:]}
         last = {}
         for c in range(sys.maxunicode + 1):
-            k = category(chr(c))[0]
-            if k in ranges:
+            kind = category(chr(c))
+            for k in (kind[0], kind):
+                if k not in ranges:
+                    continue
                 if last.get(k) == c - 1:
                     ranges[k][-1][1] = c
                 else:
@@ -1144,9 +1151,9 @@ class Tokenizer:
         out, i, inside = [], 0, False
         while i < len(regex):
             if regex.startswith("\\p{", i):
-                body = text[regex[i + 3]]
-                out.append(body if inside else f"[{body}]")
-                i += 5
+                name = regex[i + 3:regex.index("}", i)]
+                out.append(text[name] if inside else f"[{text[name]}]")
+                i += len(name) + 4
             elif regex[i] == "\\":
                 out.append(regex[i:i + 2])
                 i += 2

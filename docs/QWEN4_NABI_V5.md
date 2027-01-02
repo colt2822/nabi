@@ -1,6 +1,6 @@
 # `.nabi` version 5: Qwen4-35B-A3B
 
-The NaBi Qwen4 models ([2.9 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit), [2.25 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit))
+The NaBi Qwen4 models ([3.25 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-3.25bit), [2.9 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.9bit), [2.25 bits](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-2.25bit))
 are text-only conversions of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8).
 They have a separate CUDA executable, `build/nabi_qwen4_cuda`, and a Python launcher, `tools/qwen4_run.py`.
 `bin/nabi run`, `bin/nabi serve` and `tools/nabi_serve.py` use the same executable, see [Serving](#serving). `tools/nabi_run.py`, the
@@ -22,7 +22,7 @@ RTX builds used the following settings for the measured runs.
 | RTX 4090 | 89 | 12.4 |
 | RTX 5090 | 120 | 12.8 |
 
-Run these commands from the [NaBi v0.5.0 source tree](https://github.com/colt2822/nabi/tree/v0.5.0).
+Run these commands from the [NaBi v0.5.1 source tree](https://github.com/colt2822/nabi/tree/v0.5.1).
 The example builds for the RTX 4090. Use `-B` when changing cards to rebuild the executable.
 
 ```bash
@@ -40,7 +40,7 @@ python3 tools/qwen4_run.py chat "${ENGINE[@]}" --tokenizer models/qwen4/tokenize
 The default GPU is 0. To select another, set `CUDA_VISIBLE_DEVICES` before running Python, or pass `--device N`.
 Use the same tokenizer and both weight files from one revision. Allow about 26 GB of disk
 space and enough host RAM for the 10.56 GB sidecar, the token embeddings and the OS.
-At 512K the measured peak on an RTX 4090 was 18,797 MiB (16,912 MiB for the 2.25-bit model), so leave GPU memory headroom. A shorter
+At 512K the measured peak on an RTX 4090 was 18,797 MiB (16,912 MiB for the 2.25-bit model, 19,806 MiB for the 3.25-bit model), so leave GPU memory headroom. A shorter
 `--max-seq` reduces the cache allocation. The 512K limit includes generated tokens.
 
 ## Measure decode and check the output
@@ -117,7 +117,7 @@ Names are those of the checkpoint without `model.language_model.`. New dtypes: 9
 **Panel order.** 3.25-bit panels follow `panel3` in `nabi3_cuda_ops.cuh`, including inside
 `mlp.bank`. The exporter reordered the intermediate training panels for CUDA. The 2.25-bit
 panels keep their original order. Each of the 40 backbone layers has 192 routed experts at
-2.25 bits and 64 at 3.25 bits in the 2.25-bit model (`25_75`), or 90 and 166 in the 2.9-bit model (`65_35`). The shared expert uses 3.25 bits.
+2.25 bits and 64 at 3.25 bits in the 2.25-bit model (`25_75`), or 90 and 166 in the 2.9-bit model (`65_35`). In the 3.25-bit model (`100_0`) all 256 use 3.25 bits. The shared expert uses 3.25 bits.
 
 **Draft layer.** The exporter fitted its matrices to 3.25 bits in closed form, without calibration.
 

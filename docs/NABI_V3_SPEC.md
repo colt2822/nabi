@@ -4,7 +4,7 @@
 A new flag changes no existing file, and readers that do not know it refuse the file.
 
 A `.nabi` file holds one dense decoder model and is read in place with mmap: Qwen3, or Llama 3 and Mistral with the flag
-`NABI_FILE_NO_QK_NORM`. Version 3 stores the projection weights in 3.125 or 3.25 bits.
+`NABI_FILE_NO_QK_NORM`, or Ministral 3 and the text model of Devstral Small 2 with `NABI_FILE_YARN` as well. Version 3 stores the projection weights in 3.125 or 3.25 bits.
 The C definitions are in `include/nabi_block.h` (file) and `include/nabi_3bit_cpu.h` (panels).
 `tools/nabi_inspect.py` checks files against them.
 
@@ -49,7 +49,14 @@ Everything is little-endian. Every tensor starts at a multiple of 64 bytes, and 
 | 112 | u32 | `panel_bytes` | 1600 (3.125 bits) or 1664 (3.25 bits) |
 | 116 | u32 | `align` | 64 |
 | 120 | u32 | `toc_crc32` | CRC-32 of the tensor table |
-| 124 | u8[132] | `reserved` | 0 |
+| 124 | u32 | `yarn_original` | this field and the next six: 0 without `NABI_FILE_YARN` |
+| 128 | f64 | `yarn_factor` | at least 1 |
+| 136 | f64 | `yarn_beta_fast` | above `yarn_beta_slow` |
+| 144 | f64 | `yarn_beta_slow` | positive |
+| 152 | f64 | `yarn_mscale` | not negative |
+| 160 | f64 | `yarn_mscale_all_dim` | not negative |
+| 168 | f64 | `query_beta` | not negative |
+| 176 | u8[80] | `reserved` | 0 |
 
 `heads * head_dim` must be a multiple of 128, and `kv_heads * head_dim` a multiple of 32.
 
@@ -61,11 +68,21 @@ The magic is the same in versions 1 and 3: read `version` to tell them apart. Ve
 | `NABI_FILE_HADAMARD` | 1 | inputs of a projection pass through a Hadamard transform first, section 5 |
 | `NABI_FILE_TIED_EMBED` | 2 | there is no `lm_head.weight`; the head is `model.embed_tokens.weight` |
 | `NABI_FILE_NO_QK_NORM` | 4 | there are no `q_norm` and `k_norm` tensors, and queries and keys are not normalized |
+| `NABI_FILE_YARN` | 8 | YaRN and scaled queries, see below |
 
 A reader must refuse a file with any other flag.
 
-Positions are plain RoPE with `rope_theta`. The header cannot hold RoPE scaling (Llama 3.1 and later) or a sliding window (Mistral 7B
-v0.1), so a writer must refuse such models.
+Without `NABI_FILE_YARN` positions are plain RoPE with `rope_theta`. The header cannot hold the RoPE scaling of Llama 3.1 and later or a
+sliding window (Mistral 7B v0.1), so a writer must refuse such models.
+
+With `NABI_FILE_YARN` the seven fields from offset 124 are `original_max_position_embeddings`, `factor`, `beta_fast`, `beta_slow`, `mscale`,
+`mscale_all_dim` and `llama_4_scaling_beta` of the model's `rope_parameters`, and `rope_theta` is above 1. A reader that does not know
+the flag refuses the file. With `d = head_dim`, `o = yarn_original` and `channel(n) = d ln(o / (2 pi n)) / (2 ln rope_theta)`:
+
+- `low = max(floor(channel(yarn_beta_fast)), 0)`, `high = min(ceil(channel(yarn_beta_slow)), d - 1)`; if they are equal, `high` grows by 0.001.
+- Frequency `i` of `d / 2` is `f (1 - r) + f r / yarn_factor`, where `f = rope_theta^(-2i/d)` and `r = (i - low) / (high - low)` limited to [0, 1].
+- cos and sin are multiplied by `m(yarn_mscale) / m(yarn_mscale_all_dim)`, or by `m(1)` if either is 0. `m(s) = 0.1 s ln(yarn_factor) + 1`.
+- After RoPE, the queries at position `p` are multiplied by `1 + query_beta ln(1 + floor(p / o))`. Keys and values are not.
 
 ## 3. Tensor table
 
@@ -187,8 +204,8 @@ one on the model card.
 ## 7. Not in the file
 
 - **The tokenizer.** Put `tokenizer.json` of the base model next to the file.
-- **The KV cache format, the context length and RoPE scaling.** The engine chooses them. Above `max_positions` the CUDA engine uses
-  YaRN (`include/nabi_rope.h`), with factor `max_seq / 32768` for a model that declares 40,960 positions.
+- **The KV cache format, the context length and RoPE scaling beyond the model's own.** The engine chooses them. Above `max_positions`
+  the CUDA engine stretches a file without `NABI_FILE_YARN` with YaRN (`include/nabi_rope.h`), with factor `max_seq / 32768` for a model that declares 40,960 positions.
 - **How the weights were fitted.** See the model card.
 
 ## 8. Released files

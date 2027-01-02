@@ -70,7 +70,8 @@ typedef struct {
                                 * retrieval: attention reads at most this many positions, the first pages,
                                 * the latest and those that match the query best (nabi_tiered.h).
                                 * YaRN above max_positions (nabi_rope.h), up to
-                                * NABI_CUDA_MAX_STRETCH times. Qwen validated Qwen3 up to 131,072. */
+                                * NABI_CUDA_MAX_STRETCH times. Qwen validated Qwen3 up to 131,072.
+                                * A file with NABI_FILE_YARN is never stretched further. */
     uint32_t prefill_k;        /* widest pass of nabi_cuda_prefill(): 4, 16 or 32; 0: the default, 32 */
     uint32_t pro_kv;           /* center Q8_0 or Q4_0 keys before RoPE, off by default */
 } nabi_cuda_options;

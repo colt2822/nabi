@@ -101,7 +101,7 @@ import nabi_webui  # noqa: E402
 MAX_BODY = 16 << 20
 REUSE = 16  # a shorter common beginning is only the chat template
 THINKERS = ("qwen3", "qwen4")  # chat formats with reasoning and tools
-OLLAMA_VERSION = "0.5.0-nabi"
+OLLAMA_VERSION = "0.5.1-nabi"
 PAGE = nr.PAGE_TOKENS
 THINK, END_THINK, CALL, END_CALL = nr.THINK, nr.END_THINK, "<tool_call>", "</tool_call>"
 ENDS = ("<|im_end|>", "<|endoftext|>")
@@ -2653,7 +2653,7 @@ def open_backend(a):
     tok = nr.Tokenizer(a.tokenizer or Path(a.nabi).parent)
     limit = min(header.max_positions or nr.BITRIP_MAX_TOKENS, nr.BITRIP_MAX_TOKENS)
     if a.hot_tokens and header.max_positions:
-        limit = min(nr.CudaEngine.MAX_STRETCH * header.max_positions, 65535 * nr.CudaEngine.PAGE_TOKENS)
+        limit = min(header.stretched_positions, 65535 * nr.CudaEngine.PAGE_TOKENS)
     if a.ctx and a.ctx > limit:
         raise nr.RunError(f"--ctx is above the {limit} positions of this model")
     name = a.model_name or Path(a.nabi).stem

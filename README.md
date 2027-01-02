@@ -13,6 +13,10 @@ runner read **523,776 tokens in 80.3 seconds** and decoded at **174 tokens/s
 without drafts**. That leaves 512 output tokens in the 524,288-position
 window. On HumanEval the same pack solved **146/164** problems (89.0%).
 
+The [3.25-bit pack](https://huggingface.co/colt2822/Qwen4-35B-A3B-NABI-3.25bit) solved **152/164** (92.7%) and peaked at
+**19,806 MiB** for the whole card at 512K, where hybrid drafts decoded at **288 tokens/s**: `nabi pull qwen4-35b:3.25bit`.
+[Devstral Small 2 24B](#devstral-small-2-24b) also runs, from a 10.12 GB file.
+
 Use it for a large repository or document that needs to stay in one
 conversation. Keep Ollama for your model library and point your coding
 client at NaBi when you need the longer context. The engine is MIT licensed.
@@ -26,14 +30,14 @@ are available separately.
 ## Run Qwen4 on one GPU
 
 **No compiler or CUDA toolkit is needed.** The `-cuda` archive of the
-[v0.5.0 release](https://github.com/colt2822/nabi/releases/tag/v0.5.0) has the Qwen4 engine with
+[v0.5.1 release](https://github.com/colt2822/nabi/releases/tag/v0.5.1) has the Qwen4 engine with
 kernels for RTX 30, 40 and 50. It needs Linux x86-64, an NVIDIA driver, Python 3.10+, glibc 2.35 or newer, libgomp and zlib.
 The RTX 4090 is the only card the speeds below were measured on. For Qwen3 on a GPU use the
 [Docker image](#docker) or `make cuda-engine`: this archive has the GPU engine for Qwen4 only.
 
 ```bash
-for f in nabi-v0.5.0-linux-x86_64-cuda.tar.gz nabi-v0.5.0-linux-x86_64-cpu.tar.gz install.sh SHA256SUMS; do
-  curl -fLO https://github.com/colt2822/nabi/releases/download/v0.5.0/$f
+for f in nabi-v0.5.1-linux-x86_64-cuda.tar.gz nabi-v0.5.1-linux-x86_64-cpu.tar.gz install.sh SHA256SUMS; do
+  curl -fLO https://github.com/colt2822/nabi/releases/download/v0.5.1/$f
 done
 sha256sum -c SHA256SUMS && sh install.sh --cuda
 export PATH="$HOME/.local/bin:$PATH"
@@ -71,6 +75,16 @@ three replies at 512K positions. With `--ctx 1048576` the card peaked at **22,06
 
 ## Qwen4 speed and coding quality
 
+| RTX 4090, 3.25-bit, PRO-Q4 | 4K | 64K | 512K |
+|---|---:|---:|---:|
+| Prefill, tokens/s | 8,426 | 7,942 | 6,557 |
+| Plain decode, tokens/s | 192 | 190 | 176 |
+| Hybrid decode, tokens/s | 259 | 302 | 288 |
+
+Measured with commit `8631a86`, which v0.5.0 and later contain; the v0.5.1 build was not benchmarked. Medians of three runs,
+one run at 512K. Plain and hybrid decoding gave the same tokens at all three lengths, and a 512K prompt returned three of three
+hidden codes. The 2.9-bit pack:
+
 | RTX 4090, 2.9-bit, PRO-Q4 | 4K | 64K | 256K | 512K |
 |---|---:|---:|---:|---:|
 | Prefill, tokens/s | 8,589 | 8,082 | 7,307 | 6,521 |
@@ -90,16 +104,17 @@ is 1,048,576 positions. NaBi's measured limit is **524,288**.
 
 | HumanEval, one greedy attempt, thinking off | Solved | pass@1 |
 |---|---:|---:|
+| NaBi 3.25-bit, fast prefill | 152/164 | 92.7% |
 | NaBi 2.9-bit, fast prefill | 146/164 | 89.0% |
 | NaBi 2.25-bit, old prefill | 139/164 | 84.8% |
 | llama.cpp UD-IQ2_XXS | 151/164 | 92.1% |
 | llama.cpp UD-Q4_K_M | 153/164 | 93.3% |
 
 All used the same prompts and grader, 4,096 positions and up to 2,048 new
-tokens. The 2.9-bit result used greedy hybrid decoding. The other three scores
-came from an earlier pod. The two NaBi runs differed on 15 tasks, 11 to 4
-in favor of 2.9 bits (exact McNemar p = 0.12). Both the weights and the
-prefill path changed. The GGUFs solved more tasks in these runs.
+tokens. The 3.25-bit and 2.9-bit results used greedy hybrid decoding. The scores
+come from different pods, and those of NaBi from different engine versions.
+3.25 bits beat 2.9 bits on 12 tasks and lost on 6 (exact McNemar p = 0.24), and
+beat 2.25 bits 16 to 3 (p = 0.004). These runs cannot tell it apart from either GGUF.
 
 On the earlier 4090, UD-Q4_K_M ran out of GPU memory at 256K and 512K. UD-IQ2_XXS
 reached 512K with q8 KV. The [same-pod benchmark](docs/BAKEOFF.md) compares
@@ -112,7 +127,7 @@ IDs and records out-of-memory results separately.
 |---|---:|---:|---:|
 | `qwen4-35b:2.9bit`, `qwen4-35b` | 65% | 25.57 GB | 19.71 GB |
 | `qwen4-35b:2.25bit` | 25% | 23.96 GB | 17.73 GB |
-| `qwen4-35b:3.25bit` | 100% | reserved, unpublished | |
+| `qwen4-35b:3.25bit` | 100% | 26.98 GB | 20.77 GB |
 
 For terminal chat run `./bin/nabi run qwen4-35b` after stopping the server.
 The old names `qwen4-35b-a3b` (2.25 bits) and `qwen4-35b-a3b-2.9bit` still
@@ -163,7 +178,7 @@ besides the Hugging Face downloader.
 |---|---:|---:|---:|
 | `qwen4-35b:2.9bit`, `qwen4-35b` | 65% | 25.57 GB | 19.71 GB |
 | `qwen4-35b:2.25bit` | 25% | 23.96 GB | 17.73 GB |
-| `qwen4-35b:3.25bit` | 100% | reserved, not made yet | |
+| `qwen4-35b:3.25bit` | 100% | 26.98 GB | 20.77 GB |
 
 The names of v0.4, `qwen4-35b-a3b` (2.25 bits) and `qwen4-35b-a3b-2.9bit`, still work and use the same folders.
 `--kv pro-q8` stores keys and values with 8 bits and takes 2.4 GiB more at 512K; on HumanEval it scored like PRO-Q4 (145 and 146 of 164).
@@ -205,9 +220,9 @@ The RTX 3060 Ti ran at 59.7 tok/s during power measurements. The other decode sp
 
 ### Install a Linux x86-64 release
 
-Download [the v0.5.0 CPU archive](https://github.com/colt2822/nabi/releases/download/v0.5.0/nabi-v0.5.0-linux-x86_64-cpu.tar.gz),
-[install.sh](https://github.com/colt2822/nabi/releases/download/v0.5.0/install.sh) and
-[SHA256SUMS](https://github.com/colt2822/nabi/releases/download/v0.5.0/SHA256SUMS) into one directory.
+Download [the v0.5.1 CPU archive](https://github.com/colt2822/nabi/releases/download/v0.5.1/nabi-v0.5.1-linux-x86_64-cpu.tar.gz),
+[install.sh](https://github.com/colt2822/nabi/releases/download/v0.5.1/install.sh) and
+[SHA256SUMS](https://github.com/colt2822/nabi/releases/download/v0.5.1/SHA256SUMS) into one directory.
 The installer checks the archive before unpacking. It also works inside an already extracted release.
 Installation requires no network, compiler, toolkit or root access.
 
@@ -620,10 +635,32 @@ cannot identify PRO-KV.
 - **32B speeds** were measured on the file from before its final tuning, which has the same size and layout.
 - **`--spec` speeds** in the table are the best of five prompts. Over all five, the 14B averages 89.2 tok/s and the 32B 22.8.
 
+## Devstral Small 2 24B
+
+[Devstral Small 2 24B](https://huggingface.co/colt2822/Devstral-Small-2-24B-NABI-3.25bit) is Mistral's coding model, here text only and with
+3.25-bit projections in a **10.12 GB** file. It needs NaBi v0.5.1 or newer: the file carries the model's own YaRN positions and query
+scaling behind the flag `NABI_FILE_YARN`, which older versions refuse with "unknown flags".
+
+```bash
+./bin/nabi pull devstral-24b
+./bin/nabi serve devstral-24b        # on a GPU with the Docker image or `make cuda-engine`; otherwise on the CPU
+```
+
+| RTX 4090, FP16 KV, greedy | 4K | 32K |
+|---|---:|---:|
+| Prefill, tokens/s | 1,325 | 894 |
+| Decode, tokens/s | 79 | 53 |
+| Decode with prompt lookup, tokens/s | 152 | 81 |
+
+- **HumanEval: 138/164 (84.1%)**, one greedy attempt. The original FP8 model was not run, so the loss from quantization is unknown.
+- The whole card peaked at 15,225 MiB with 32,768 positions and 10,354 MiB with 4,096. The file declares 393,216 positions; nothing above 32K was run.
+- These numbers are from the development engine (`fc84dbc`) that v0.5.1 takes this support from. **The v0.5.1 build has not run this model on a GPU.**
+- The server takes chat without tools. The native `build/nabi` cannot read this tokenizer; `nabi run`, `nabi serve` and `tools/nabi_run.py` can.
+
 ## Other architectures
 
 The engines also run Llama 3 and Mistral 7B v0.3: the same block as Qwen3, without the RMS norms of queries and keys. The file says so
-with the flag `NABI_FILE_NO_QK_NORM`, and `rope_theta` is read from its header. There are no published files of these models yet.
+with the flag `NABI_FILE_NO_QK_NORM`, and `rope_theta` is read from its header. There are no published files of these two yet.
 
 Text prompts work as they do for Qwen3. Put the base model's `tokenizer.json` next to the file; its contents decide the tokenizer, the
 first token (`<|begin_of_text|>` or `<s>`), the end tokens and the chat format:
@@ -634,16 +671,16 @@ python3 tools/nabi_run.py --nabi model.nabi --chat --prompt 'Why is the sky blue
 ```
 
 - `python3 tools/nabi_inspect.py arch path/to/config.json --json` shows the header of a model, and under `unsupported` what the format cannot hold:
-  the RoPE scaling of Llama 3.1 and later, and sliding windows.
+  the RoPE scaling of Llama 3.1 and later, and sliding windows. YaRN of Ministral 3 models such as Devstral Small 2 fits.
 - The chat formats are those of Qwen3 (`<|im_start|>`), Llama 3 (`<|start_header_id|>`) and Mistral 7B v0.3 (`[INST]`). A tokenizer of
-  another kind is refused, including the "tekken" files of newer Mistral models; give `--prompt` token ids, such as `1,2,3`, instead.
+  another kind is refused, and `build/nabi` also refuses the "tekken" files of newer Mistral models; give `--prompt` token ids, such as `1,2,3`, instead.
 - Tools, JSON-schema tool calls and thinking in `tools/nabi_serve.py` are for the chat formats of Qwen3 and Qwen4 only.
 - The GPU engine needs a `head_dim` of 128.
 
 ## Build release archives
 
 On a Linux x86-64 builder with GCC, zlib development headers, Python 3.10+ and GNU utilities,
-run `scripts/build_release.sh`. The default version comes from Git. Use `--version v0.5.0` and
+run `scripts/build_release.sh`. The default version comes from Git. Use `--version v0.5.1` and
 `--out-dir DIR` to override the name and `dist/` destination. Build on the oldest glibc you
 intend to support. For repeat builds use the same toolchain, source and `SOURCE_DATE_EPOCH`
 (defaults to the last commit time).
